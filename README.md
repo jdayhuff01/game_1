@@ -19,7 +19,7 @@ Hex tiles on a 3D ground, with 2D pixel sprites standing on them.
 | Mouse wheel | Zoom |
 
 ## Resources
-Building a city claims its hex and the six around it. Every 20 seconds each
+Building a city claims every unowned hex within `CLAIM_RADIUS` of it. Every 20 seconds each
 owned hex gives its owner oil, wood, stone and cows: each of its values times 10,
 rounded up.
 

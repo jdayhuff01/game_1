@@ -254,8 +254,9 @@ func _update_cities() -> void:
 		if nodes.selected != selected:
 			nodes.selected = selected
 			var color: Color = Color.WHITE if selected else game.players[city.owner].color
-			# The border surrounds the tiles the city collects food and wood from.
-			var worked := Hex.area(city.cell, City.CLAIM_RADIUS).filter(game.map.in_bounds)
+			# The border surrounds the hexes around the city that its owner has.
+			var worked := Hex.area(city.cell, City.CLAIM_RADIUS).filter(
+				func(cell): return game.map.in_bounds(cell) and game.map.tile_at(cell).owner == city.owner)
 			nodes.border.mesh = _outline_mesh(worked, color, 0.08)
 
 
