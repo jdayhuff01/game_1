@@ -1,7 +1,7 @@
 6d3b77f294a95ad2bb592a87da89201d
 ::res://::1797272952
 main.tscn::PackedScene::818872429957444950::1797222297::0::1::::<><><>0<>0<><>::uid://bt23ucj0jovoe::::res://scripts/main.gd
-README.md::TextFile::-1::1797273859::0::1::::<><><>0<>0<><>::
+README.md::TextFile::-1::1797289514::0::1::::<><><>0<>0<><>::
 ::res://art/::1797272881
 settler.png::CompressedTexture2D::3264966924165053277::1797221351::1797221355::1::::<><><>0<>0<>658be03e8d709c665e9ea91b8b716778<>res://.godot/imported/settler.png-0e032ed8417d208a417fcedf91b58df6.ctex::
 warrior.png::CompressedTexture2D::5444189745045613100::1797221351::1797221355::1::::<><><>0<>0<>e0e600a23702b9b43e79d41af07afcb3<>res://.godot/imported/warrior.png-900be2951453287586e3626162cbbb6f.ctex::
@@ -37,7 +37,7 @@ tile.gd::GDScript::7637939212919971309::1797268647::0::1::::Tile<>RefCounted<><>
 game.gd::GDScript::7779570113273647922::1797273226::0::1::::Game<>Node<><>0<>0<><>::
 hex.gd::GDScript::6236381037636163880::1797222004::0::1::::Hex<>RefCounted<><>0<>0<><>::
 main.gd::GDScript::3777482823949316884::1797268647::0::1::::<>Node<><>0<>0<><>::
-view.gd::GDScript::4951787153027428406::1797273859::0::1::::<>Node3D<><>0<>0<><>::
+view.gd::GDScript::4951787153027428406::1797289514::0::1::::<>Node3D<><>0<>0<><>::
 world_map.gd::GDScript::9108654039590894334::1797268647::0::1::::WorldMap<>RefCounted<><>0<>0<><>::
 ::res://scripts/constants/::1797271442
 day_night.gd::GDScript::3508477773644753482::1797273818::0::1::::DayNightSettings<>RefCounted<><>0<>0<><>::
@@ -52,7 +52,8 @@ turret.gd::GDScript::3749019574145006521::1797273719::0::1::::Turret<>RefCounted
 ::res://scripts/constants/buildables/states/::1797270431
 city.gd::GDScript::6238045225841300541::1797273705::0::1::::City<>RefCounted<><>0<>0<><>::
 settlement.gd::GDScript::456919198094505459::1797273705::0::1::::Settlement<>RefCounted<><>0<>0<><>::
-::res://scripts/constants/sprites/::1797268650
+::res://scripts/constants/sprites/::1797282127
+citizen.gd::GDScript::3433102573014686801::1797273930::0::1::::Citizen<>RefCounted<><>0<>0<><>::
 settler.gd::GDScript::4968432326084759428::1797273705::0::1::::Settler<>RefCounted<><>0<>0<><>::
 units.gd::GDScript::7262586555165749946::1797268845::0::1::::Units<>RefCounted<><>0<>0<><>::
 warrior.gd::GDScript::2458002981631834923::1797273705::0::1::::Warrior<>RefCounted<><>0<>0<><>::

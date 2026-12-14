@@ -530,8 +530,8 @@ func _unhandled_input(event: InputEvent) -> void:
 			game.request_train.rpc_id(1, selected_settlement, "settler")
 
 
-## Left button. Clicking your unit or settlement selects it. Clicking anywhere else
-## sends the selected units there. Dragging a box selects the units inside it.
+## Left button. Clicking your unit selects it. With units selected, clicking anywhere
+## else (settlements too) sends them there; with none, it can select a settlement. Dragging a box selects the units inside it.
 ## "box" is in screen pixels.
 func _select(box: Rect2) -> void:
 	var me := game.my_index()
@@ -549,17 +549,22 @@ func _select(box: Rect2) -> void:
 			if is_click:
 				return
 	if is_click:
+		var target := _cell_under(box.position)
 		for id in game.settlements:
 			var settlement: Dictionary = game.settlements[id]
 			var middle := Hex.center(settlement.cell)
 			# Accept a click on the settlement's hex or on its picture.
-			if settlement.owner == me and (_cell_under(box.position) == settlement.cell
-					or _screen_of(middle).distance_to(box.position) < _screen_radius(middle)):
+			if _cell_under(box.position) != settlement.cell \
+					and _screen_of(middle).distance_to(box.position) >= _screen_radius(middle):
+				continue
+			if not previous.is_empty():
+				target = settlement.cell  # units are selected, so go there instead
+			elif settlement.owner == me:
 				selected_settlement = id
-		# Nothing of yours was clicked, so it's an order to move there.
-		if selected_settlement < 0 and not previous.is_empty():
+		# None of your units was clicked, so it's an order to move there.
+		if not previous.is_empty():
 			selected_units = previous  # they stay selected
-			game.request_move.rpc_id(1, selected_units, _cell_under(box.position))
+			game.request_move.rpc_id(1, selected_units, target)
 
 
 func _update_info() -> void:

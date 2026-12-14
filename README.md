@@ -11,9 +11,10 @@ Hex tiles on a 3D ground, with 2D pixel sprites standing on them.
 ## Controls
 | Input | Action |
 |---|---|
-| Left click your unit or settlement | Select it |
+| Left click your unit | Select it |
+| Left click your settlement, with no units selected | Select it |
 | Drag a box | Select the units inside it |
-| Left click elsewhere | Move selected units there |
+| Left click elsewhere, settlements included | Move selected units there |
 | Esc (or drag a box over empty ground) | Deselect |
 | Right click your settler | Build menu: settlement |
 | Right click an empty hex you own | Build menu: turret |
