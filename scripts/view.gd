@@ -13,7 +13,7 @@ const TOP_BAR_HEIGHT := 48.0  # pixels
 
 var game: Game
 var selected_units: Array = []
-var selected_city := -1
+var selected_settlement := -1
 
 var _camera := Camera3D.new()
 var _focus := Vector2.ZERO  # the spot on the ground the camera looks at
@@ -21,12 +21,15 @@ var _zoom := 12.0  # how far away the camera is
 var _info := Label.new()
 var _info_panel := PanelContainer.new()
 var _countdown := Label.new()
+var _phase_icon := TextureRect.new()  # sun or moon
+var _phase_timer := Label.new()
+var _night := ColorRect.new()  # see-through dark sheet over the world
 var _resource_labels: Array[Label] = []  # the numbers in the top bar
 var _overlay := Control.new()  # flat drawing on top: health bars and drag box
 var _drag_start = null  # where the left mouse button went down, or null
 var _shown_pos := {}  # unit id -> position, smoothed between updates
 var _unit_nodes := {}  # unit id -> {root, ring}
-var _city_nodes := {}  # city id -> {root, border}
+var _settlement_nodes := {}  # settlement id -> {root, border}
 var _hover := MeshInstance3D.new()
 var _textures := {}
 
@@ -36,7 +39,9 @@ func _ready() -> void:
 		_textures[texture_name] = load("res://art/%s.png" % texture_name)
 	for type in Units.TYPES:
 		_textures[type] = load(Units.TYPES[type].SPRITE)
-	_textures["city"] = load(City.SPRITE)
+	_textures["settlement"] = load(Settlement.SPRITE)
+	_textures["sun"] = load(DayNightSettings.DAY_ICON)
+	_textures["moon"] = load(DayNightSettings.NIGHT_ICON)
 
 	RenderingServer.set_default_clear_color(Color("14202c"))
 	_build_ground()
@@ -51,6 +56,11 @@ func _ready() -> void:
 	add_child(_hover)
 
 	var layer := CanvasLayer.new()
+	# Added first, so the health bars and menus are drawn over it and stay bright.
+	_night.color = Color(DayNightSettings.NIGHT_TINT, 0.0)
+	_night.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_night.set_anchors_preset(Control.PRESET_FULL_RECT)
+	layer.add_child(_night)
 	_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
 	_overlay.draw.connect(_draw_overlay)
@@ -75,6 +85,7 @@ func _build_top_bar(layer: CanvasLayer) -> void:
 	background.border_color = Color("5a4a2f")
 	background.border_width_bottom = 3
 	background.content_margin_left = 12
+	background.content_margin_right = 12
 	bar.add_theme_stylebox_override("panel", background)
 	layer.add_child(bar)
 
@@ -103,6 +114,24 @@ func _build_top_bar(layer: CanvasLayer) -> void:
 	_countdown.add_theme_font_size_override("font_size", 20)
 	_countdown.add_theme_color_override("font_color", Color("e8d36a"))
 	row.add_child(_countdown)
+
+	# An empty stretchy gap pushes everything after it to the right-hand end.
+	var gap := Control.new()
+	gap.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	gap.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.add_child(gap)
+
+	var clock := HBoxContainer.new()
+	clock.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.add_child(clock)
+	_phase_icon.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_phase_icon.custom_minimum_size = Vector2(32, 32)
+	_phase_icon.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_phase_icon.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	_phase_icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	clock.add_child(_phase_icon)
+	_phase_timer.add_theme_font_size_override("font_size", 20)
+	clock.add_child(_phase_timer)
 
 
 # --- Building the world (once, at the start) ---------------------------------
@@ -209,16 +238,28 @@ func _process(delta: float) -> void:
 	_place_camera()
 	# Forget things that have died or been used up.
 	selected_units = selected_units.filter(func(id): return game.units.has(id))
-	if not game.cities.has(selected_city):
-		selected_city = -1
-	_update_cities()
+	if not game.settlements.has(selected_settlement):
+		selected_settlement = -1
+	_update_settlements()
 	_update_units(delta)
 	var hovered := _cell_under(get_viewport().get_mouse_position())
 	_hover.visible = game.map.in_bounds(hovered)
 	if _hover.visible:
 		_hover.mesh = _outline_mesh([hovered], Color(1, 1, 1, 0.6), 0.04)
 	_update_info()
+	_update_day_night(delta)
 	_overlay.queue_redraw()
+
+
+## Fades the world darker at night and back again in the morning.
+func _update_day_night(delta: float) -> void:
+	var night := game.is_night()
+	var full := DayNightSettings.NIGHT_TINT.a
+	var step := full * delta / DayNightSettings.FADE_TIME
+	_night.color.a = move_toward(_night.color.a, full if night else 0.0, step)
+	var left := ceili(game.time_left_in_phase())
+	_phase_icon.texture = _textures["moon" if night else "sun"]
+	_phase_timer.text = "%d:%02d" % [left / 60, left % 60]
 
 
 ## Moves the camera so the ground stays under the mouse as it is dragged.
@@ -235,28 +276,28 @@ func _place_camera() -> void:
 	_camera.rotation = Vector3(-tilt, 0, 0)
 
 
-func _update_cities() -> void:
-	for id in _city_nodes.keys():
-		if not game.cities.has(id):
-			_city_nodes[id].root.queue_free()
-			_city_nodes.erase(id)
-	for id in game.cities:
-		var city: Dictionary = game.cities[id]
-		if not _city_nodes.has(id):
+func _update_settlements() -> void:
+	for id in _settlement_nodes.keys():
+		if not game.settlements.has(id):
+			_settlement_nodes[id].root.queue_free()
+			_settlement_nodes.erase(id)
+	for id in game.settlements:
+		var settlement: Dictionary = game.settlements[id]
+		if not _settlement_nodes.has(id):
 			var root := Node3D.new()
 			add_child(root)
-			_add_sprite(root, "city", Hex.center(city.cell), 1.0)
+			_add_sprite(root, "settlement", Hex.center(settlement.cell), 1.0)
 			var border := MeshInstance3D.new()
 			root.add_child(border)
-			_city_nodes[id] = {"root": root, "border": border, "selected": null}
-		var nodes: Dictionary = _city_nodes[id]
-		var selected: bool = id == selected_city
+			_settlement_nodes[id] = {"root": root, "border": border, "selected": null}
+		var nodes: Dictionary = _settlement_nodes[id]
+		var selected: bool = id == selected_settlement
 		if nodes.selected != selected:
 			nodes.selected = selected
-			var color: Color = Color.WHITE if selected else game.players[city.owner].color
-			# The border surrounds the hexes around the city that its owner has.
-			var worked := Hex.area(city.cell, City.CLAIM_RADIUS).filter(
-				func(cell): return game.map.in_bounds(cell) and game.map.tile_at(cell).owner == city.owner)
+			var color: Color = Color.WHITE if selected else game.players[settlement.owner].color
+			# The border surrounds the hexes around the settlement that its owner has.
+			var worked := Hex.area(settlement.cell, Settlement.CLAIM_RADIUS).filter(
+				func(cell): return game.map.in_bounds(cell) and game.map.tile_at(cell).owner == settlement.owner)
 			nodes.border.mesh = _outline_mesh(worked, color, 0.08)
 
 
@@ -301,12 +342,12 @@ func _make_unit_node(unit: Dictionary) -> Dictionary:
 	return {"root": root, "ring": ring}
 
 
-## Where a unit appears. On a city it stands in front, so both can be seen.
+## Where a unit appears. On a settlement it stands in front, so both can be seen.
 func _drawn_pos(id: int) -> Vector2:
 	var pos: Vector2 = _shown_pos.get(id, game.units[id].pos)
 	var cell := Hex.cell_at(pos)
-	for city in game.cities.values():
-		if city.cell == cell:
+	for settlement in game.settlements.values():
+		if settlement.cell == cell:
 			return pos + Vector2(0, 0.35)
 	return pos
 
@@ -359,11 +400,11 @@ func _unhandled_input(event: InputEvent) -> void:
 	elif event is InputEventKey and event.pressed and not event.echo:
 		if event.keycode == KEY_B:
 			for id in selected_units:
-				game.request_found_city.rpc_id(1, id)
-		elif event.keycode == KEY_1 and selected_city >= 0:
-			game.request_train.rpc_id(1, selected_city, "warrior")
-		elif event.keycode == KEY_2 and selected_city >= 0:
-			game.request_train.rpc_id(1, selected_city, "settler")
+				game.request_found_settlement.rpc_id(1, id)
+		elif event.keycode == KEY_1 and selected_settlement >= 0:
+			game.request_train.rpc_id(1, selected_settlement, "warrior")
+		elif event.keycode == KEY_2 and selected_settlement >= 0:
+			game.request_train.rpc_id(1, selected_settlement, "settler")
 
 
 ## A click selects one thing; dragging a box selects all your units inside it.
@@ -372,7 +413,7 @@ func _select(box: Rect2) -> void:
 	var me := game.my_index()
 	var is_click := box.size.length() < 6.0
 	selected_units = []
-	selected_city = -1
+	selected_settlement = -1
 	for id in game.units:
 		if game.units[id].owner != me:
 			continue
@@ -383,13 +424,13 @@ func _select(box: Rect2) -> void:
 			if is_click:
 				return
 	if is_click:
-		for id in game.cities:
-			var city: Dictionary = game.cities[id]
-			var middle := Hex.center(city.cell)
-			# Accept a click on the city's hex or on its picture.
-			if city.owner == me and (_cell_under(box.position) == city.cell
+		for id in game.settlements:
+			var settlement: Dictionary = game.settlements[id]
+			var middle := Hex.center(settlement.cell)
+			# Accept a click on the settlement's hex or on its picture.
+			if settlement.owner == me and (_cell_under(box.position) == settlement.cell
 					or _screen_of(middle).distance_to(box.position) < _screen_radius(middle)):
-				selected_city = id
+				selected_settlement = id
 
 
 func _update_info() -> void:
@@ -410,17 +451,17 @@ func _update_info() -> void:
 		if tile.owner != Tile.NO_OWNER:
 			owner_name = "you" if tile.owner == me else ("NPC" if game.players[tile.owner].is_npc() else "opponent")
 		lines.append("Hex gives %s    Owner: %s" % [_amount_text(tile.yields()), owner_name])
-	if selected_city >= 0:
-		var city: Dictionary = game.cities[selected_city]
-		if city.training != "":
-			lines.append("Training %s... %d s" % [city.training, ceili(city.time_left)])
+	if selected_settlement >= 0:
+		var settlement: Dictionary = game.settlements[selected_settlement]
+		if settlement.training != "":
+			lines.append("Training %s... %d s" % [settlement.training, ceili(settlement.time_left)])
 		else:
 			for i in 2:
 				var type: String = ["warrior", "settler"][i]
 				var info: GDScript = Units.TYPES[type]
 				lines.append("[%d] Train %s (%s)" % [i + 1, type, _amount_text(info.COST)])
 	elif selected_units.any(func(id): return game.units[id].type == "settler"):
-		lines.append("[B] Build a city here")
+		lines.append("[B] Build a settlement here")
 	_info.text = "\n".join(lines)
 	_info_panel.visible = not lines.is_empty()
 

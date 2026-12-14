@@ -1,6 +1,6 @@
 class_name City
 
-const SPRITE := "res://art/city.png"
+const SPRITE := "res://art/buildables/states/city.png"
 const MIN_DISTANCE := 4  # hexes between cities
 const HP := 100.0
 const COST := [0, 100, 100, 0]

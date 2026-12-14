@@ -19,7 +19,25 @@ const SPRITES := {
 		"wwwwwwwwwwwwwwww", "wwwwWWwwwwwwwwww", "wwwWwwWwwwwwwwww", "wwwwwwwwwwwwwwww",
 		"wwwwwwwwwwwWWwww", "wwwwwwwwwwWwwWww", "wwwwwwwwwwwwwwww", "wwwwwwwwwwwwwwww",
 	],
-	"city": [
+	"ui/sun": [
+		"................", ".......y........", ".......y........", "..y.........y...",
+		"...y..yyy..y....", ".....yyyyy......", "....yyyyyyy.....", ".yy.yyyyyyy.yy..",
+		"....yyyyyyy.....", ".....yyyyy......", "...y..yyy..y....", "..y.........y...",
+		".......y........", ".......y........", "................", "................",
+	],
+	"ui/moon": [
+		"................", "................", "......iiii......", "....iiii........",
+		"...iiii.........", "...iii..........", "..iiii..........", "..iiii..........",
+		"..iiiii.........", "...iiiii......i.", "...iiiiiii..iii.", "....iiiiiiiiii..",
+		"......iiiiii....", "................", "................", "................",
+	],
+	"buildables/states/settlement": [
+		"................", "................", "................", "................",
+		".......kk.......", "......kbbk......", ".....kbbbbk.....", "....kbbbbbbk....",
+		"...kbbbbbbbbk...", "..kkkkkkkkkkkk..", "...kcccccccck...", "...kccckkccck...",
+		"...kccckBkcck...", "...kkkkkkkkkk...", "................", "................",
+	],
+	"buildables/states/city": [
 		"................", ".......k........", "......krk.......", ".....krrrk......",
 		"....krrrrrk.....", "...krrrrrrrk....", "..kkkkkkkkkkk...", "...kccccccckk...",
 		"...kcycccycckrk.", "...kcccccccckrrk", "...kccBBBcckkkkk", "...kccBBBcckcck.",
@@ -41,7 +59,8 @@ const SPRITES := {
 
 
 func _init() -> void:
-	DirAccess.make_dir_recursive_absolute("res://art")
+	DirAccess.make_dir_recursive_absolute("res://art/ui")
+	DirAccess.make_dir_recursive_absolute("res://art/buildables/states")
 	for sprite_name in SPRITES:
 		var path: String = "res://art/%s.png" % sprite_name
 		if FileAccess.file_exists(path):

@@ -1,5 +1,7 @@
 class_name Settlement
 
+const SPRITE := "res://art/buildables/states/settlement.png"
+const MIN_DISTANCE := 4  # hexes between settlements
 const HP := 100.0
 const COST := [0, 100, 100, 0]
 const CLAIM_RADIUS := 1  # you own every unclaimed hex up to this many hexes away

@@ -11,17 +11,23 @@ Hex tiles on a 3D ground, with 2D pixel sprites standing on them.
 ## Controls
 | Input | Action |
 |---|---|
-| Left click / drag | Select your units, or click your city |
+| Left click / drag | Select your units, or click your settlement |
 | Right click | Move selected units |
-| B | Settler builds a city |
-| 1 / 2 | Selected city trains a warrior / settler |
+| B | Settler builds a settlement |
+| 1 / 2 | Selected settlement trains a warrior / settler |
 | Hold the scroll wheel down and drag | Move the camera |
 | Mouse wheel | Zoom |
 
 ## Resources
-Building a city claims every unowned hex within `CLAIM_RADIUS` of it. Every 20 seconds each
+Building a settlement claims every unowned hex within `CLAIM_RADIUS` of it. Every 20 seconds each
 owned hex gives its owner oil, wood, stone and cows: each of its values times 10,
 rounded up.
+
+## Day and night
+A match starts in daytime and swaps between day and night every 5 minutes. The top right
+shows a sun or moon and the time left until the next swap. Night only
+darkens the screen for now. The length, fade time and colour are in
+`scripts/constants/day_night.gd`.
 
 ## Play together over Tailscale
 1. Install Tailscale (tailscale.com/download) on both PCs.
@@ -44,16 +50,18 @@ game real time.
 |---|---|
 | `main.tscn` | The scene the game starts in (one node) |
 | `scripts/main.gd` | Start menu, hosting and joining |
-| `scripts/game.gd` | Rules: movement, combat, cities, networking |
+| `scripts/game.gd` | Rules: movement, combat, settlements, networking |
 | `scripts/view.gd` | 3D drawing, camera, mouse and keyboard |
 | `scripts/hex.gd` | Hex grid math |
 | `objects/tile.gd` | The `Tile` class: one hex of the map |
 | `objects/player.gd` | The `Player` class: a person or NPC and their resources |
 | `scripts/world_map.gd` | Random map and pathfinding |
 | `scripts/constants/` | Numbers and picture paths, one file per thing |
-| `art/` | 16x16 PNG sprites (units, city) |
+| `art/` | 16x16 PNG sprites (units, buildings) |
 | `art/terrain/` | Ground textures for land and water |
 | `art/resources/` | Icons for the top bar |
+| `art/buildables/` | Settlement, city and turret pictures |
+| `art/ui/` | Sun and moon icons |
 | `tools/make_sprites.gd` | Made the starter sprites |
 
 The host's PC is the referee. When you right click, your game does not move the
@@ -66,5 +74,5 @@ browser), keep it 16x16, save over it, and run the game again. Copy the new art
 to the other PC too, or you will each see different pictures.
 
 ## Not built yet
-Capturing cities, winning or losing, fog of war, more unit types, buildings,
+Upgrading a settlement to a city, capturing settlements, winning or losing, fog of war, more unit types, buildings,
 technology, sound.

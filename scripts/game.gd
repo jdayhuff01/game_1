@@ -12,7 +12,8 @@ var players: Array[Player] = []  # people first (index 0 is the host), then NPCs
 var starts: Array  # starting cell of each player
 var units := {}  # id -> {owner, type, pos, hp, path}
 var time_to_collect := ResourceTypes.COLLECT_INTERVAL  # seconds until the next payout
-var cities := {}  # id -> {owner, cell, training, time_left}
+var settlements := {}  # id -> {owner, cell, training, time_left}
+var clock := 0.0  # seconds since the match started
 
 var _next_id := 1
 var _snapshot_timer := 0.0
@@ -50,13 +51,23 @@ func _index_of_peer(peer_id: int) -> int:
 	return -1
 
 
-func can_found_city(cell: Vector2i) -> bool:
+func can_found_settlement(cell: Vector2i) -> bool:
 	if not map.is_land(cell):
 		return false
-	for city in cities.values():
-		if Hex.distance(city.cell, cell) < City.MIN_DISTANCE:
+	for settlement in settlements.values():
+		if Hex.distance(settlement.cell, cell) < Settlement.MIN_DISTANCE:
 			return false
 	return true
+
+
+## The match starts in daytime, then swaps every PHASE_LENGTH seconds.
+func is_night() -> bool:
+	return int(clock / DayNightSettings.PHASE_LENGTH) % 2 == 1
+
+
+## Seconds until day turns to night, or night turns to day.
+func time_left_in_phase() -> float:
+	return DayNightSettings.PHASE_LENGTH - fmod(clock, DayNightSettings.PHASE_LENGTH)
 
 
 ## What a player collects every 20 seconds from all the tiles they own.
@@ -115,33 +126,33 @@ func _walking_from(pos: Vector2) -> Vector2i:
 
 
 @rpc("any_peer", "call_local", "reliable")
-func request_found_city(unit_id: int) -> void:
+func request_found_settlement(unit_id: int) -> void:
 	var player := _sender_index()
 	if not units.has(unit_id):
 		return
 	var unit: Dictionary = units[unit_id]
 	var cell := Hex.cell_at(unit.pos)
-	if unit.owner != player or unit.type != "settler" or not can_found_city(cell):
+	if unit.owner != player or unit.type != "settler" or not can_found_settlement(cell):
 		return
-	cities[_take_id()] = {"owner": player, "cell": cell, "training": "", "time_left": 0.0}
-	_claim(player, Hex.area(cell, City.CLAIM_RADIUS))
+	settlements[_take_id()] = {"owner": player, "cell": cell, "training": "", "time_left": 0.0}
+	_claim(player, Hex.area(cell, Settlement.CLAIM_RADIUS))
 	units.erase(unit_id)
 
 
 @rpc("any_peer", "call_local", "reliable")
-func request_train(city_id: int, type: String) -> void:
+func request_train(settlement_id: int, type: String) -> void:
 	var player := _sender_index()
-	if not cities.has(city_id) or not Units.TYPES.has(type):
+	if not settlements.has(settlement_id) or not Units.TYPES.has(type):
 		return
-	var city: Dictionary = cities[city_id]
+	var settlement: Dictionary = settlements[settlement_id]
 	var info: GDScript = Units.TYPES[type]
-	if city.owner != player or city.training != "":
+	if settlement.owner != player or settlement.training != "":
 		return
 	if not players[player].can_afford(info.COST):
 		return
 	players[player].pay(info.COST)
-	city.training = type
-	city.time_left = info.TRAIN_TIME
+	settlement.training = type
+	settlement.time_left = info.TRAIN_TIME
 
 
 func _sender_index() -> int:
@@ -153,9 +164,10 @@ func _sender_index() -> int:
 func _physics_process(delta: float) -> void:
 	if map == null or not multiplayer.is_server():
 		return
+	clock += delta
 	_move_units(delta)
 	_fight(delta)
-	_run_cities(delta)
+	_run_settlements(delta)
 	_collect(delta)
 
 	_snapshot_timer += delta
@@ -190,14 +202,14 @@ func _fight(delta: float) -> void:
 			units.erase(id)
 
 
-func _run_cities(delta: float) -> void:
-	for city in cities.values():
-		if city.training == "":
+func _run_settlements(delta: float) -> void:
+	for settlement in settlements.values():
+		if settlement.training == "":
 			continue
-		city.time_left -= delta
-		if city.time_left <= 0.0:
-			_spawn_unit(city.owner, city.training, city.cell)
-			city.training = ""
+		settlement.time_left -= delta
+		if settlement.time_left <= 0.0:
+			_spawn_unit(settlement.owner, settlement.training, settlement.cell)
+			settlement.training = ""
 
 
 ## Every 20 seconds, all owned tiles pay their owners at once.
@@ -235,7 +247,7 @@ func _pack_state() -> PackedByteArray:
 	var owners := PackedByteArray()  # 0 = no owner, 1 = player 0, and so on
 	for tile in map.tiles:
 		owners.append(tile.owner + 1)
-	var state := [units, cities, resources, owners, time_to_collect]
+	var state := [units, settlements, resources, owners, time_to_collect, clock]
 	return var_to_bytes(state).compress(FileAccess.COMPRESSION_GZIP)
 
 
@@ -243,9 +255,10 @@ func _pack_state() -> PackedByteArray:
 func receive_state(packed: PackedByteArray) -> void:
 	var state: Array = bytes_to_var(packed.decompress_dynamic(1 << 20, FileAccess.COMPRESSION_GZIP))
 	units = state[0]
-	cities = state[1]
+	settlements = state[1]
 	for i in players.size():
 		players[i].resources = state[2][i]
 	for i in map.tiles.size():
 		map.tiles[i].owner = state[3][i] - 1
 	time_to_collect = state[4]
+	clock = state[5]
