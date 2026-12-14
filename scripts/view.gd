@@ -1,0 +1,385 @@
+extends Node3D
+## Everything you see and click. It reads the Game's state and sends requests,
+## but never changes the state itself.
+##
+## The world is 3D: flat hexes on the ground, with 2D sprites standing on them
+## and turned to face the camera. A position (x, y) in the game is the point
+## (x, 0, y) here.
+
+const PAN_SPEED := 1.0  # higher is faster
+const CAMERA_TILT := 50.0  # degrees looking down; 90 would be straight down
+const ZOOM_MIN := 6.0
+const ZOOM_MAX := 24.0
+
+var game: Game
+var selected_units: Array = []
+var selected_city := -1
+
+var _camera := Camera3D.new()
+var _focus := Vector2.ZERO  # the spot on the ground the camera looks at
+var _zoom := 12.0  # how far away the camera is
+var _info := Label.new()
+var _overlay := Control.new()  # flat drawing on top: health bars and drag box
+var _drag_start = null  # where the left mouse button went down, or null
+var _shown_pos := {}  # unit id -> position, smoothed between updates
+var _unit_nodes := {}  # unit id -> {root, ring}
+var _city_nodes := {}  # city id -> {root, border}
+var _hover := MeshInstance3D.new()
+var _textures := {}
+
+
+func _ready() -> void:
+	for sprite_name in Defs.GROUND_TEXTURES + Defs.UNITS.keys() + ["city"]:
+		_textures[sprite_name] = load("res://art/%s.png" % sprite_name)
+
+	RenderingServer.set_default_clear_color(Color("14202c"))
+	_build_ground()
+
+	_camera.fov = 40.0
+	add_child(_camera)
+	_camera.make_current()
+	_focus = Hex.center(game.starts[game.my_index()])
+	_place_camera()
+
+	_hover.mesh = _outline_mesh([game.starts[0]], Color(1, 1, 1, 0.6), 0.04)
+	add_child(_hover)
+
+	var layer := CanvasLayer.new()
+	_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_overlay.draw.connect(_draw_overlay)
+	layer.add_child(_overlay)
+	var panel := PanelContainer.new()
+	panel.position = Vector2(8, 8)
+	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	panel.add_child(_info)
+	layer.add_child(panel)
+	add_child(layer)
+
+
+# --- Building the world (once, at the start) ---------------------------------
+
+## One mesh for each terrain type, made of all the hexes of that type.
+func _build_ground() -> void:
+	for terrain in Defs.GROUND_TEXTURES.size():
+		var surface := SurfaceTool.new()
+		surface.begin(Mesh.PRIMITIVE_TRIANGLES)
+		var count := 0
+		for cell in _all_cells():
+			if game.map.terrain_at(cell) != terrain:
+				continue
+			count += 1
+			var middle := Hex.center(cell)
+			for i in 6:
+				for point in [middle, Hex.corner(cell, i), Hex.corner(cell, (i + 1) % 6)]:
+					# The UV says which part of the picture goes on this point.
+					surface.set_uv((point - middle) / (Hex.RADIUS * 2.0) + Vector2(0.5, 0.5))
+					surface.add_vertex(_to_3d(point))
+		if count == 0:
+			continue
+		var material := _flat_material(Color.WHITE)
+		material.albedo_texture = _textures[Defs.GROUND_TEXTURES[terrain]]
+		material.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST
+		var ground := MeshInstance3D.new()
+		ground.mesh = surface.commit()
+		ground.material_override = material
+		add_child(ground)
+
+	# Faint lines between the hexes.
+	var lines := ImmediateMesh.new()
+	lines.surface_begin(Mesh.PRIMITIVE_LINES, _flat_material(Color(0, 0, 0, 0.2)))
+	for cell in _all_cells():
+		for i in 6:
+			lines.surface_add_vertex(_to_3d(Hex.corner(cell, i), 0.005))
+			lines.surface_add_vertex(_to_3d(Hex.corner(cell, (i + 1) % 6), 0.005))
+	lines.surface_end()
+	var grid := MeshInstance3D.new()
+	grid.mesh = lines
+	add_child(grid)
+
+
+func _all_cells() -> Array[Vector2i]:
+	var cells: Array[Vector2i] = []
+	for y in Defs.MAP_SIZE.y:
+		for x in Defs.MAP_SIZE.x:
+			cells.append(Vector2i(x, y))
+	return cells
+
+
+static func _to_3d(pos: Vector2, height := 0.0) -> Vector3:
+	return Vector3(pos.x, height, pos.y)
+
+
+static func _flat_material(color: Color) -> StandardMaterial3D:
+	var material := StandardMaterial3D.new()
+	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	material.cull_mode = BaseMaterial3D.CULL_DISABLED
+	material.albedo_color = color
+	if color.a < 1.0:
+		material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	return material
+
+
+## A picture that stands on the ground and faces the camera.
+## "size" is its width and height, where 1 is the width of a hex.
+func _add_sprite(parent: Node, sprite_name: String, pos: Vector2, size: float) -> Sprite3D:
+	var sprite := Sprite3D.new()
+	sprite.texture = _textures[sprite_name]
+	sprite.pixel_size = size / sprite.texture.get_width()
+	sprite.offset = Vector2(0, sprite.texture.get_height() / 2.0)  # feet on the ground
+	sprite.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	sprite.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST
+	sprite.alpha_cut = SpriteBase3D.ALPHA_CUT_DISCARD
+	sprite.position = _to_3d(pos)
+	parent.add_child(sprite)
+	return sprite
+
+
+## The outline around a group of hexes, as a ribbon lying on the ground.
+func _outline_mesh(cells: Array, color: Color, width: float) -> ImmediateMesh:
+	var mesh := ImmediateMesh.new()
+	mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES, _flat_material(color))
+	for cell in cells:
+		var middle := Hex.center(cell)
+		for i in 6:
+			var a := Hex.corner(cell, i)
+			var b := Hex.corner(cell, (i + 1) % 6)
+			# Skip edges shared with another hex in the group.
+			if cells.has(Hex.cell_at((a + b) - middle)):
+				continue
+			var inner_a := a.move_toward(middle, width)
+			var inner_b := b.move_toward(middle, width)
+			for point in [a, b, inner_b, a, inner_b, inner_a]:
+				mesh.surface_add_vertex(_to_3d(point, 0.015))
+	mesh.surface_end()
+	return mesh
+
+
+# --- Every frame --------------------------------------------------------------
+
+func _process(delta: float) -> void:
+	_move_camera(delta)
+	# Forget things that have died or been used up.
+	selected_units = selected_units.filter(func(id): return game.units.has(id))
+	if not game.cities.has(selected_city):
+		selected_city = -1
+	_update_cities()
+	_update_units(delta)
+	var hovered := _cell_under(get_viewport().get_mouse_position())
+	_hover.visible = game.map.in_bounds(hovered)
+	if _hover.visible:
+		_hover.mesh = _outline_mesh([hovered], Color(1, 1, 1, 0.6), 0.04)
+	_update_info()
+	_overlay.queue_redraw()
+
+
+func _move_camera(delta: float) -> void:
+	var direction := Vector2.ZERO
+	if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT):
+		direction.x -= 1
+	if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT):
+		direction.x += 1
+	if Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP):
+		direction.y -= 1
+	if Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN):
+		direction.y += 1
+	_focus += direction * PAN_SPEED * _zoom * delta
+	_place_camera()
+
+
+func _place_camera() -> void:
+	var map_size := Vector2(Defs.MAP_SIZE.x + 0.5, Defs.MAP_SIZE.y * Hex.ROW_HEIGHT)
+	_focus = _focus.clamp(Vector2(4, 3), map_size - Vector2(4, 3))
+	var tilt := deg_to_rad(CAMERA_TILT)
+	_camera.position = _to_3d(_focus) + Vector3(0, sin(tilt), cos(tilt)) * _zoom
+	_camera.rotation = Vector3(-tilt, 0, 0)
+
+
+func _update_cities() -> void:
+	for id in _city_nodes.keys():
+		if not game.cities.has(id):
+			_city_nodes[id].root.queue_free()
+			_city_nodes.erase(id)
+	for id in game.cities:
+		var city: Dictionary = game.cities[id]
+		if not _city_nodes.has(id):
+			var root := Node3D.new()
+			add_child(root)
+			_add_sprite(root, "city", Hex.center(city.cell), 1.0)
+			var border := MeshInstance3D.new()
+			root.add_child(border)
+			_city_nodes[id] = {"root": root, "border": border, "selected": null}
+		var nodes: Dictionary = _city_nodes[id]
+		var selected: bool = id == selected_city
+		if nodes.selected != selected:
+			nodes.selected = selected
+			var color: Color = Color.WHITE if selected else Defs.PLAYER_COLORS[city.owner]
+			# The border surrounds the tiles the city collects food and wood from.
+			var worked := Hex.area(city.cell, 1).filter(game.map.in_bounds)
+			nodes.border.mesh = _outline_mesh(worked, color, 0.08)
+
+
+func _update_units(delta: float) -> void:
+	for id in _unit_nodes.keys():
+		if not game.units.has(id):
+			_unit_nodes[id].root.queue_free()
+			_unit_nodes.erase(id)
+			_shown_pos.erase(id)
+	for id in game.units:
+		var unit: Dictionary = game.units[id]
+		if not _unit_nodes.has(id):
+			_unit_nodes[id] = _make_unit_node(unit)
+			_shown_pos[id] = unit.pos
+		_shown_pos[id] = _shown_pos[id].lerp(unit.pos, minf(delta * 15.0, 1.0))
+		var nodes: Dictionary = _unit_nodes[id]
+		nodes.root.position = _to_3d(_drawn_pos(id))
+		nodes.ring.visible = id in selected_units
+
+
+func _make_unit_node(unit: Dictionary) -> Dictionary:
+	var root := Node3D.new()
+	add_child(root)
+	var disc := CylinderMesh.new()
+	disc.top_radius = 0.28
+	disc.bottom_radius = 0.28
+	disc.height = 0.02
+	var base := MeshInstance3D.new()
+	base.mesh = disc
+	base.material_override = _flat_material(Defs.PLAYER_COLORS[unit.owner])
+	base.position.y = 0.02
+	root.add_child(base)
+	var torus := TorusMesh.new()
+	torus.inner_radius = 0.3
+	torus.outer_radius = 0.36
+	var ring := MeshInstance3D.new()
+	ring.mesh = torus
+	ring.material_override = _flat_material(Color.WHITE)
+	ring.position.y = 0.03
+	root.add_child(ring)
+	_add_sprite(root, unit.type, Vector2.ZERO, 0.75)
+	return {"root": root, "ring": ring}
+
+
+## Where a unit appears. On a city it stands in front, so both can be seen.
+func _drawn_pos(id: int) -> Vector2:
+	var pos: Vector2 = _shown_pos.get(id, game.units[id].pos)
+	var cell := Hex.cell_at(pos)
+	for city in game.cities.values():
+		if city.cell == cell:
+			return pos + Vector2(0, 0.35)
+	return pos
+
+
+# --- Mouse and keyboard -------------------------------------------------------
+
+## The spot on the ground under a point of the screen.
+func _ground_under(screen: Vector2) -> Vector2:
+	var origin := _camera.project_ray_origin(screen)
+	var ray := _camera.project_ray_normal(screen)
+	var hit := origin - ray * (origin.y / ray.y)
+	return Vector2(hit.x, hit.z)
+
+
+func _cell_under(screen: Vector2) -> Vector2i:
+	return Hex.cell_at(_ground_under(screen))
+
+
+## Where the middle of a sprite standing at "pos" appears on the screen.
+func _screen_of(pos: Vector2) -> Vector2:
+	return _camera.unproject_position(_to_3d(pos, 0.3))
+
+
+## Roughly how many screen pixels half a hex covers near "pos".
+func _screen_radius(pos: Vector2) -> float:
+	return _screen_of(pos).distance_to(_screen_of(pos + Vector2(0.45, 0)))
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton:
+		var mouse: Vector2 = event.position
+		if event.button_index == MOUSE_BUTTON_LEFT:
+			if event.pressed:
+				_drag_start = mouse
+			elif _drag_start != null:
+				_select(Rect2(_drag_start, mouse - _drag_start).abs())
+				_drag_start = null
+		elif event.button_index == MOUSE_BUTTON_RIGHT and event.pressed and not selected_units.is_empty():
+			game.request_move.rpc_id(1, selected_units, _cell_under(mouse))
+		elif event.button_index == MOUSE_BUTTON_WHEEL_UP and event.pressed:
+			_zoom = maxf(_zoom / 1.1, ZOOM_MIN)
+		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN and event.pressed:
+			_zoom = minf(_zoom * 1.1, ZOOM_MAX)
+	elif event is InputEventKey and event.pressed and not event.echo:
+		if event.keycode == KEY_B:
+			for id in selected_units:
+				game.request_found_city.rpc_id(1, id)
+		elif event.keycode == KEY_1 and selected_city >= 0:
+			game.request_train.rpc_id(1, selected_city, "warrior")
+		elif event.keycode == KEY_2 and selected_city >= 0:
+			game.request_train.rpc_id(1, selected_city, "settler")
+
+
+## A click selects one thing; dragging a box selects all your units inside it.
+## "box" is in screen pixels.
+func _select(box: Rect2) -> void:
+	var me := game.my_index()
+	var is_click := box.size.length() < 6.0
+	selected_units = []
+	selected_city = -1
+	for id in game.units:
+		if game.units[id].owner != me:
+			continue
+		var pos := _drawn_pos(id)
+		var clicked := is_click and _screen_of(pos).distance_to(box.position) < _screen_radius(pos)
+		if clicked or (not is_click and box.has_point(_screen_of(pos))):
+			selected_units.append(id)
+			if is_click:
+				return
+	if is_click:
+		for id in game.cities:
+			var city: Dictionary = game.cities[id]
+			var middle := Hex.center(city.cell)
+			# Accept a click on the city's hex or on its picture.
+			if city.owner == me and (_cell_under(box.position) == city.cell
+					or _screen_of(middle).distance_to(box.position) < _screen_radius(middle)):
+				selected_city = id
+
+
+func _update_info() -> void:
+	var me := game.my_index()
+	var income := Vector2.ZERO
+	for city in game.cities.values():
+		if city.owner == me:
+			income += game.city_income(city)
+	var lines := [
+		"Food %d (+%.1f/s)    Wood %d (+%.1f/s)" % [game.stock[me].x, income.x, game.stock[me].y, income.y],
+		"Left click / drag: select    Right click: move    WASD: camera    Wheel: zoom",
+	]
+	if selected_city >= 0:
+		var city: Dictionary = game.cities[selected_city]
+		if city.training != "":
+			lines.append("Training %s... %d s" % [city.training, ceili(city.time_left)])
+		else:
+			for i in 2:
+				var type: String = ["warrior", "settler"][i]
+				var info: Dictionary = Defs.UNITS[type]
+				lines.append("[%d] Train %s (%d food, %d wood)" % [i + 1, type, info.food, info.wood])
+	elif selected_units.any(func(id): return game.units[id].type == "settler"):
+		lines.append("[B] Build a city here")
+	_info.text = "\n".join(lines)
+
+
+func _draw_overlay() -> void:
+	for id in game.units:
+		var unit: Dictionary = game.units[id]
+		var health: float = unit.hp / Defs.UNITS[unit.type].hp
+		if health < 1.0:
+			var pos := _drawn_pos(id)
+			var width := _screen_radius(pos) * 1.6
+			var top := _screen_of(pos) + Vector2(-width / 2, -width * 0.7)
+			_overlay.draw_rect(Rect2(top, Vector2(width, 5)), Color.BLACK)
+			_overlay.draw_rect(Rect2(top, Vector2(width * health, 5)), Color.GREEN)
+
+	if _drag_start != null:
+		var mouse := get_viewport().get_mouse_position()
+		_overlay.draw_rect(Rect2(_drag_start, mouse - _drag_start).abs(), Color.WHITE, false, 1.0)

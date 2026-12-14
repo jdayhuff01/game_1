@@ -1,0 +1,61 @@
+# Hearthlands
+
+A small real-time, two-player strategy game made with Godot 4.8 and GDScript.
+Hex tiles on a 3D ground, with 2D pixel sprites standing on them.
+
+## Run it
+1. Open Godot, click **Import**, and pick `project.godot` in this folder.
+2. Press **F5** (or the play button, top right).
+3. Click **Play alone (practice)** to try it by yourself.
+
+## Controls
+| Input | Action |
+|---|---|
+| Left click / drag | Select your units, or click your city |
+| Right click | Move selected units |
+| B | Settler builds a city |
+| 1 / 2 | Selected city trains a warrior / settler |
+| WASD or arrows, mouse wheel | Move and zoom the camera |
+
+## Play together over Tailscale
+1. Install Tailscale (tailscale.com/download) on both PCs.
+2. Get both PCs on the same Tailscale network: invite the other person to yours,
+   or share your machine with them from the Tailscale admin page.
+3. Both PCs need Godot 4.8 and an identical copy of this folder.
+4. One person clicks **Host a game**. If Windows Firewall asks, click Allow.
+5. The other types the host's `100.x.x.x` address and clicks **Join**.
+
+The game uses UDP port 24545.
+
+## How it works
+Godot builds games from **nodes** arranged in a tree. A script attached to a
+node gives it behaviour. Two functions run by themselves: `_ready()` once when
+the node appears, and `_process(delta)` every frame, where `delta` is the number
+of seconds since the last frame. Multiplying speeds by `delta` is what makes the
+game real time.
+
+| File | What it does |
+|---|---|
+| `main.tscn` | The scene the game starts in (one node) |
+| `scripts/main.gd` | Start menu, hosting and joining |
+| `scripts/game.gd` | Rules: movement, combat, cities, networking |
+| `scripts/view.gd` | 3D drawing, camera, mouse and keyboard |
+| `scripts/hex.gd` | Hex grid math |
+| `scripts/world_map.gd` | Random map and pathfinding |
+| `scripts/defs.gd` | All the balance numbers |
+| `art/` | 16x16 PNG sprites (units, city, water) |
+| `art/terrain/` | Ground textures for the four land types |
+| `tools/make_sprites.gd` | Made the starter sprites |
+
+The host's PC is the referee. When you right click, your game does not move the
+unit. It asks the host to (`request_move`), and the host sends both players the
+result ten times a second. Any new action follows the same pattern.
+
+## Changing the art
+Open a PNG from `art/` in a pixel editor (LibreSprite is free, Piskel runs in a
+browser), keep it 16x16, save over it, and run the game again. Copy the new art
+to the other PC too, or you will each see different pictures.
+
+## Not built yet
+Capturing cities, winning or losing, fog of war, more unit types, buildings,
+technology, sound.

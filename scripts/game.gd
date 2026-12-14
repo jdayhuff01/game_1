@@ -1,0 +1,209 @@
+class_name Game
+extends Node
+## The rules of the game.
+##
+## Only the HOST runs the simulation. A player never changes the game directly:
+## they send a "request_..." message to the host, the host checks it is allowed,
+## and then sends everyone the new state. That keeps both screens in agreement.
+
+const SNAPSHOT_INTERVAL := 0.1  # seconds between state updates to the guest
+var map: WorldMap
+var peer_ids: Array  # network id of each player; index 0 is the host
+var starts: Array  # starting cell of each player
+var units := {}  # id -> {owner, type, pos, hp, path}
+var cities := {}  # id -> {owner, cell, training, time_left}
+var stock := []  # per player: Vector2(food, wood)
+
+var _next_id := 1
+var _snapshot_timer := 0.0
+
+
+func setup(tile_values: Array, start_cells: Array, ids: Array) -> void:
+	map = WorldMap.new(tile_values)
+	starts = start_cells
+	peer_ids = ids
+	for i in peer_ids.size():
+		stock.append(Vector2(60, 40))
+	if multiplayer.is_server():
+		for i in peer_ids.size():
+			_spawn_unit(i, "settler", starts[i])
+			# Stand the warrior beside the settler, not on top of them.
+			var beside: Vector2i = starts[i]
+			for cell in Hex.neighbors(starts[i]):
+				if map.is_land(cell):
+					beside = cell
+					break
+			_spawn_unit(i, "warrior", beside)
+
+
+## Which player (0 or 1) is sitting at this computer.
+func my_index() -> int:
+	return peer_ids.find(multiplayer.get_unique_id())
+
+
+func can_found_city(cell: Vector2i) -> bool:
+	if not map.is_land(cell):
+		return false
+	for city in cities.values():
+		if Hex.distance(city.cell, cell) < Defs.MIN_CITY_DISTANCE:
+			return false
+	return true
+
+
+func city_income(city: Dictionary) -> Vector2:
+	var total := Vector2.ZERO
+	for cell in Hex.area(city.cell, 1):
+		if map.in_bounds(cell):
+			total += Defs.YIELDS[map.terrain_at(cell)]
+	return total
+
+
+# --- Requests from players (run on the host) ---------------------------------
+
+@rpc("any_peer", "call_local", "reliable")
+func request_move(unit_ids: Array, target: Vector2i) -> void:
+	var player := _sender_index()
+	if player < 0 or not map.is_land(target):
+		return
+	# A group gathers around the clicked hex, so they don't stack.
+	var goals := Hex.area(target, 2).filter(map.is_land)
+	var slot := 0
+	for id in unit_ids:
+		if not units.has(id) or units[id].owner != player:
+			continue
+		var goal: Vector2i = goals[slot % goals.size()]
+		var from := _walking_from(units[id].pos)
+		var path := map.find_path(from, goal)
+		# An empty path to our own cell just means "stop in the middle of it".
+		if path.is_empty() and goal == from:
+			path = [goal]
+		units[id].path = path
+		slot += 1
+
+
+## The hex a route should start from. A unit cutting a corner can be just over
+## the water's edge, so use the land next to it in that case.
+func _walking_from(pos: Vector2) -> Vector2i:
+	var cell := Hex.cell_at(pos)
+	if map.is_land(cell):
+		return cell
+	for other in Hex.neighbors(cell):
+		if map.is_land(other):
+			return other
+	return cell
+
+
+@rpc("any_peer", "call_local", "reliable")
+func request_found_city(unit_id: int) -> void:
+	var player := _sender_index()
+	if not units.has(unit_id):
+		return
+	var unit: Dictionary = units[unit_id]
+	var cell := Hex.cell_at(unit.pos)
+	if unit.owner != player or unit.type != "settler" or not can_found_city(cell):
+		return
+	cities[_take_id()] = {"owner": player, "cell": cell, "training": "", "time_left": 0.0}
+	units.erase(unit_id)
+
+
+@rpc("any_peer", "call_local", "reliable")
+func request_train(city_id: int, type: String) -> void:
+	var player := _sender_index()
+	if not cities.has(city_id) or not Defs.UNITS.has(type):
+		return
+	var city: Dictionary = cities[city_id]
+	var info: Dictionary = Defs.UNITS[type]
+	if city.owner != player or city.training != "":
+		return
+	if stock[player].x < info.food or stock[player].y < info.wood:
+		return
+	stock[player] -= Vector2(info.food, info.wood)
+	city.training = type
+	city.time_left = info.train_time
+
+
+func _sender_index() -> int:
+	return peer_ids.find(multiplayer.get_remote_sender_id())
+
+
+# --- Simulation (host only) --------------------------------------------------
+
+func _physics_process(delta: float) -> void:
+	if map == null or not multiplayer.is_server():
+		return
+	_move_units(delta)
+	_fight(delta)
+	_run_cities(delta)
+
+	_snapshot_timer += delta
+	if _snapshot_timer >= SNAPSHOT_INTERVAL and multiplayer.get_peers().size() > 0:
+		_snapshot_timer = 0.0
+		receive_state.rpc(_pack_state())
+
+
+func _move_units(delta: float) -> void:
+	for unit in units.values():
+		if unit.path.is_empty():
+			continue
+		var terrain := map.terrain_at(_walking_from(unit.pos))
+		var step: float = Defs.UNITS[unit.type].speed * maxf(Defs.SPEED_ON[terrain], 0.5) * delta
+		var goal := Hex.center(unit.path[0])
+		unit.pos = unit.pos.move_toward(goal, step)
+		if unit.pos == goal:
+			unit.path.remove_at(0)
+
+
+func _fight(delta: float) -> void:
+	for unit in units.values():
+		var damage: float = Defs.UNITS[unit.type].damage
+		if damage <= 0.0:
+			continue
+		for other in units.values():
+			if other.owner != unit.owner and unit.pos.distance_to(other.pos) <= Defs.ATTACK_RANGE:
+				other.hp -= damage * delta
+				break  # one target at a time
+	# Remove the dead after everyone has swung, so neither side gets to hit first.
+	for id in units.keys():
+		if units[id].hp <= 0.0:
+			units.erase(id)
+
+
+func _run_cities(delta: float) -> void:
+	for city in cities.values():
+		stock[city.owner] += city_income(city) * delta
+		if city.training == "":
+			continue
+		city.time_left -= delta
+		if city.time_left <= 0.0:
+			_spawn_unit(city.owner, city.training, city.cell)
+			city.training = ""
+
+
+func _spawn_unit(player: int, type: String, cell: Vector2i) -> void:
+	units[_take_id()] = {
+		"owner": player,
+		"type": type,
+		"pos": Hex.center(cell),
+		"hp": Defs.UNITS[type].hp,
+		"path": [],
+	}
+
+
+func _take_id() -> int:
+	_next_id += 1
+	return _next_id
+
+
+# --- State sent from the host to the guest -----------------------------------
+
+## Squashes the state small enough to fit in one network packet.
+func _pack_state() -> PackedByteArray:
+	return var_to_bytes([units, cities, stock]).compress(FileAccess.COMPRESSION_GZIP)
+
+
+@rpc("authority", "call_remote", "unreliable_ordered")
+func receive_state(packed: PackedByteArray) -> void:
+	var state: Array = bytes_to_var(packed.decompress_dynamic(1 << 20, FileAccess.COMPRESSION_GZIP))
+	units = state[0]
+	cities = state[1]
+	stock = state[2]
