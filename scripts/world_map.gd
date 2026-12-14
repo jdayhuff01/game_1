@@ -2,17 +2,15 @@ class_name WorldMap
 extends RefCounted
 ## The grid of terrain, plus pathfinding over it.
 
-# One entry per hex, row by row: [desert, forest, mountain, plains], each from
-# 0 to 1. Water hexes have an empty array.
-var values: Array
-var tiles: PackedByteArray  # the Terrain of each hex, worked out from "values"
+var tiles: Array[Tile] = []  # one per hex, row by row
 var astar := AStar2D.new()  # finds routes between connected points
 
 
+## "tile_values" is what generate() returns: one array of values per hex.
 func _init(tile_values: Array) -> void:
-	values = tile_values
-	for entry in values:
-		tiles.append(_terrain_from(entry))
+	for i in tile_values.size():
+		var cell := Vector2i(i % Defs.MAP_SIZE.x, i / Defs.MAP_SIZE.x)
+		tiles.append(Tile.new(cell, tile_values[i]))
 	# One point for each land hex, joined to its land neighbours.
 	for y in Defs.MAP_SIZE.y:
 		for x in Defs.MAP_SIZE.x:
@@ -56,32 +54,26 @@ static func _make_noise(noise_seed: int, frequency: float) -> FastNoiseLite:
 	return noise
 
 
-## The terrain of a hex is whichever of its values is highest.
-static func _terrain_from(entry: PackedFloat32Array) -> int:
-	if entry.is_empty():
-		return Defs.Terrain.WATER
-	var best := 0
-	for i in range(1, entry.size()):
-		if entry[i] > entry[best]:
-			best = i
-	return best
-
-
 func in_bounds(cell: Vector2i) -> bool:
 	return Rect2i(Vector2i.ZERO, Defs.MAP_SIZE).has_point(cell)
 
 
-func terrain_at(cell: Vector2i) -> int:
+## The Tile object for a hex. The cell must be on the map.
+func tile_at(cell: Vector2i) -> Tile:
 	return tiles[_point_id(cell)]
+
+
+func terrain_at(cell: Vector2i) -> int:
+	return tile_at(cell).terrain
 
 
 ## [desert, forest, mountain, plains] for a hex, or empty for water.
 func values_at(cell: Vector2i) -> PackedFloat32Array:
-	return values[_point_id(cell)]
+	return tile_at(cell).values
 
 
 func is_land(cell: Vector2i) -> bool:
-	return in_bounds(cell) and terrain_at(cell) != Defs.Terrain.WATER
+	return in_bounds(cell) and tile_at(cell).is_land()
 
 
 func nearest_land(target: Vector2i) -> Vector2i:

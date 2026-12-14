@@ -15,7 +15,13 @@ Hex tiles on a 3D ground, with 2D pixel sprites standing on them.
 | Right click | Move selected units |
 | B | Settler builds a city |
 | 1 / 2 | Selected city trains a warrior / settler |
-| WASD or arrows, mouse wheel | Move and zoom the camera |
+| Hold right button and drag | Move the camera |
+| Mouse wheel | Zoom |
+
+## Resources
+Building a city claims its hex and the six around it. Every 20 seconds each
+owned hex gives its owner oil, wood, stone and cows: each of its values times 10,
+rounded up.
 
 ## Play together over Tailscale
 1. Install Tailscale (tailscale.com/download) on both PCs.
@@ -41,6 +47,8 @@ game real time.
 | `scripts/game.gd` | Rules: movement, combat, cities, networking |
 | `scripts/view.gd` | 3D drawing, camera, mouse and keyboard |
 | `scripts/hex.gd` | Hex grid math |
+| `objects/tile.gd` | The `Tile` class: one hex of the map |
+| `objects/player.gd` | The `Player` class: a person or NPC and their resources |
 | `scripts/world_map.gd` | Random map and pathfinding |
 | `scripts/defs.gd` | All the balance numbers |
 | `art/` | 16x16 PNG sprites (units, city, water) |

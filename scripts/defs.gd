@@ -11,22 +11,19 @@ const MAP_SIZE := Vector2i(48, 32)  # in hexes
 
 # Picture used for the ground of each terrain (same order as the Terrain enum).
 const GROUND_TEXTURES := ["terrain/desert", "terrain/forest", "terrain/mountain", "terrain/plains", "water"]
-# What a city earns per second from its own hex and the six around it:
-# x = food, y = wood.
-const YIELDS := [
-	Vector2(0.03, 0.03),  # desert
-	Vector2(0.04, 0.2),  # forest
-	Vector2(0.04, 0.1),  # mountain
-	Vector2(0.2, 0.0),  # plains
-	Vector2(0.1, 0.0),  # water
-]
+# The four resources, in the same order as a tile's values.
+const RESOURCE_NAMES := ["Oil", "Wood", "Stone", "Cows"]
+const STARTING_RESOURCES := [0, 50, 50, 50]
+const COLLECT_INTERVAL := 20.0  # seconds between collections from a tile
 
 # speed is tiles per second, damage is per second, train_time is seconds.
+# cost is [oil, wood, stone, cows].
 const UNITS := {
-	"settler": {"hp": 10.0, "damage": 0.0, "speed": 2.0, "food": 50, "wood": 30, "train_time": 12.0},
-	"warrior": {"hp": 30.0, "damage": 5.0, "speed": 2.5, "food": 30, "wood": 10, "train_time": 8.0},
+	"settler": {"hp": 10.0, "damage": 0.0, "speed": 2.0, "cost": [0, 50, 0, 50], "train_time": 12.0},
+	"warrior": {"hp": 30.0, "damage": 5.0, "speed": 2.5, "cost": [0, 0, 30, 20], "train_time": 8.0},
 }
 
 const ATTACK_RANGE := 1.2  # tiles
 const MIN_CITY_DISTANCE := 4  # hexes between cities
 const PLAYER_COLORS := [Color("3b7dd8"), Color("d8483b")]
+const NPC_COLOR := Color("9a9a9a")

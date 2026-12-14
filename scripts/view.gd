@@ -6,7 +6,7 @@ extends Node3D
 ## and turned to face the camera. A position (x, y) in the game is the point
 ## (x, 0, y) here.
 
-const PAN_SPEED := 1.0  # higher is faster
+const DRAG_THRESHOLD := 6.0  # pixels the mouse must move to count as a drag
 const CAMERA_TILT := 50.0  # degrees looking down; 90 would be straight down
 const ZOOM_MIN := 6.0
 const ZOOM_MAX := 24.0
@@ -21,6 +21,8 @@ var _zoom := 12.0  # how far away the camera is
 var _info := Label.new()
 var _overlay := Control.new()  # flat drawing on top: health bars and drag box
 var _drag_start = null  # where the left mouse button went down, or null
+var _right_start = null  # where the right mouse button went down, or null
+var _panning := false  # true once a right button drag has started
 var _shown_pos := {}  # unit id -> position, smoothed between updates
 var _unit_nodes := {}  # unit id -> {root, ring}
 var _city_nodes := {}  # city id -> {root, border}
@@ -158,7 +160,7 @@ func _outline_mesh(cells: Array, color: Color, width: float) -> ImmediateMesh:
 # --- Every frame --------------------------------------------------------------
 
 func _process(delta: float) -> void:
-	_move_camera(delta)
+	_place_camera()
 	# Forget things that have died or been used up.
 	selected_units = selected_units.filter(func(id): return game.units.has(id))
 	if not game.cities.has(selected_city):
@@ -173,17 +175,9 @@ func _process(delta: float) -> void:
 	_overlay.queue_redraw()
 
 
-func _move_camera(delta: float) -> void:
-	var direction := Vector2.ZERO
-	if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT):
-		direction.x -= 1
-	if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT):
-		direction.x += 1
-	if Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP):
-		direction.y -= 1
-	if Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN):
-		direction.y += 1
-	_focus += direction * PAN_SPEED * _zoom * delta
+## Moves the camera so the ground stays under the mouse as it is dragged.
+func _drag_camera(from: Vector2, to: Vector2) -> void:
+	_focus += _ground_under(from) - _ground_under(to)
 	_place_camera()
 
 
@@ -213,7 +207,7 @@ func _update_cities() -> void:
 		var selected: bool = id == selected_city
 		if nodes.selected != selected:
 			nodes.selected = selected
-			var color: Color = Color.WHITE if selected else Defs.PLAYER_COLORS[city.owner]
+			var color: Color = Color.WHITE if selected else game.players[city.owner].color
 			# The border surrounds the tiles the city collects food and wood from.
 			var worked := Hex.area(city.cell, 1).filter(game.map.in_bounds)
 			nodes.border.mesh = _outline_mesh(worked, color, 0.08)
@@ -245,7 +239,7 @@ func _make_unit_node(unit: Dictionary) -> Dictionary:
 	disc.height = 0.02
 	var base := MeshInstance3D.new()
 	base.mesh = disc
-	base.material_override = _flat_material(Defs.PLAYER_COLORS[unit.owner])
+	base.material_override = _flat_material(game.players[unit.owner].color)
 	base.position.y = 0.02
 	root.add_child(base)
 	var torus := TorusMesh.new()
@@ -303,12 +297,25 @@ func _unhandled_input(event: InputEvent) -> void:
 			elif _drag_start != null:
 				_select(Rect2(_drag_start, mouse - _drag_start).abs())
 				_drag_start = null
-		elif event.button_index == MOUSE_BUTTON_RIGHT and event.pressed and not selected_units.is_empty():
-			game.request_move.rpc_id(1, selected_units, _cell_under(mouse))
+		elif event.button_index == MOUSE_BUTTON_RIGHT:
+			if event.pressed:
+				_right_start = mouse
+				_panning = false
+			else:
+				# Letting go without having dragged is a click: move the units.
+				if _right_start != null and not _panning and not selected_units.is_empty():
+					game.request_move.rpc_id(1, selected_units, _cell_under(mouse))
+				_right_start = null
 		elif event.button_index == MOUSE_BUTTON_WHEEL_UP and event.pressed:
 			_zoom = maxf(_zoom / 1.1, ZOOM_MIN)
 		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN and event.pressed:
 			_zoom = minf(_zoom * 1.1, ZOOM_MAX)
+	elif event is InputEventMouseMotion and _right_start != null:
+		if _panning:
+			_drag_camera(event.position - event.relative, event.position)
+		elif event.position.distance_to(_right_start) > DRAG_THRESHOLD:
+			_panning = true
+			_drag_camera(_right_start, event.position)
 	elif event is InputEventKey and event.pressed and not event.echo:
 		if event.keycode == KEY_B:
 			for id in selected_units:
@@ -347,14 +354,22 @@ func _select(box: Rect2) -> void:
 
 func _update_info() -> void:
 	var me := game.my_index()
-	var income := Vector2.ZERO
-	for city in game.cities.values():
-		if city.owner == me:
-			income += game.city_income(city)
+	var income := game.income_of(me)
+	var amounts := []
+	for i in Defs.RESOURCE_NAMES.size():
+		amounts.append("%s %d (+%d)" % [Defs.RESOURCE_NAMES[i], game.players[me].resources[i], income[i]])
 	var lines := [
-		"Food %d (+%.1f/s)    Wood %d (+%.1f/s)" % [game.stock[me].x, income.x, game.stock[me].y, income.y],
-		"Left click / drag: select    Right click: move    WASD: camera    Wheel: zoom",
+		"    ".join(amounts),
+		"(+) is collected every %d s" % Defs.COLLECT_INTERVAL,
+		"Left click / drag: select    Right click: move    Right drag: camera    Wheel: zoom",
 	]
+	var hovered := _cell_under(get_viewport().get_mouse_position())
+	if game.map.in_bounds(hovered):
+		var tile := game.map.tile_at(hovered)
+		var owner_name := "nobody"
+		if tile.owner != Tile.NO_OWNER:
+			owner_name = "you" if tile.owner == me else ("NPC" if game.players[tile.owner].is_npc() else "opponent")
+		lines.append("Hex gives %s    Owner: %s" % [_amount_text(tile.yields()), owner_name])
 	if selected_city >= 0:
 		var city: Dictionary = game.cities[selected_city]
 		if city.training != "":
@@ -363,10 +378,19 @@ func _update_info() -> void:
 			for i in 2:
 				var type: String = ["warrior", "settler"][i]
 				var info: Dictionary = Defs.UNITS[type]
-				lines.append("[%d] Train %s (%d food, %d wood)" % [i + 1, type, info.food, info.wood])
+				lines.append("[%d] Train %s (%s)" % [i + 1, type, _amount_text(info.cost)])
 	elif selected_units.any(func(id): return game.units[id].type == "settler"):
 		lines.append("[B] Build a city here")
 	_info.text = "\n".join(lines)
+
+
+## Turns [oil, wood, stone, cows] into text, leaving out the zeros.
+func _amount_text(amounts) -> String:
+	var parts := []
+	for i in amounts.size():
+		if amounts[i] > 0:
+			parts.append("%d %s" % [amounts[i], Defs.RESOURCE_NAMES[i].to_lower()])
+	return "nothing" if parts.is_empty() else ", ".join(parts)
 
 
 func _draw_overlay() -> void:

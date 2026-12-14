@@ -35,7 +35,8 @@ func _build_menu() -> void:
 	_address.placeholder_text = "Host's Tailscale IP (100.x.x.x)"
 	box.add_child(_address)
 	_add_button(box, "Join", func(): join(_address.text.strip_edges()))
-	_add_button(box, "Play alone (practice)", func(): _start_match([1]))
+	# The 0 is an NPC, which owns the units on the other side of the map.
+	_add_button(box, "Play alone (practice)", func(): _start_match([1, 0]))
 
 	_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	box.add_child(_status)

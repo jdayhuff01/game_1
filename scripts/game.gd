@@ -8,24 +8,25 @@ extends Node
 
 const SNAPSHOT_INTERVAL := 0.1  # seconds between state updates to the guest
 var map: WorldMap
-var peer_ids: Array  # network id of each player; index 0 is the host
+var players: Array[Player] = []  # people first (index 0 is the host), then NPCs
 var starts: Array  # starting cell of each player
 var units := {}  # id -> {owner, type, pos, hp, path}
 var cities := {}  # id -> {owner, cell, training, time_left}
-var stock := []  # per player: Vector2(food, wood)
 
 var _next_id := 1
 var _snapshot_timer := 0.0
 
 
+## "ids" has one network id per player, with 0 standing for an NPC.
 func setup(tile_values: Array, start_cells: Array, ids: Array) -> void:
 	map = WorldMap.new(tile_values)
 	starts = start_cells
-	peer_ids = ids
-	for i in peer_ids.size():
-		stock.append(Vector2(60, 40))
+	for i in ids.size():
+		var color: Color = Defs.NPC_COLOR if ids[i] == 0 else Defs.PLAYER_COLORS[i]
+		players.append(Player.new(ids[i], color))
 	if multiplayer.is_server():
-		for i in peer_ids.size():
+		# Only players with a starting cell begin with units.
+		for i in starts.size():
 			_spawn_unit(i, "settler", starts[i])
 			# Stand the warrior beside the settler, not on top of them.
 			var beside: Vector2i = starts[i]
@@ -36,9 +37,16 @@ func setup(tile_values: Array, start_cells: Array, ids: Array) -> void:
 			_spawn_unit(i, "warrior", beside)
 
 
-## Which player (0 or 1) is sitting at this computer.
+## Which player is sitting at this computer.
 func my_index() -> int:
-	return peer_ids.find(multiplayer.get_unique_id())
+	return _index_of_peer(multiplayer.get_unique_id())
+
+
+func _index_of_peer(peer_id: int) -> int:
+	for i in players.size():
+		if players[i].peer_id == peer_id:
+			return i
+	return -1
 
 
 func can_found_city(cell: Vector2i) -> bool:
@@ -50,12 +58,24 @@ func can_found_city(cell: Vector2i) -> bool:
 	return true
 
 
-func city_income(city: Dictionary) -> Vector2:
-	var total := Vector2.ZERO
-	for cell in Hex.area(city.cell, 1):
-		if map.in_bounds(cell):
-			total += Defs.YIELDS[map.terrain_at(cell)]
+## What a player collects every 20 seconds from all the tiles they own.
+func income_of(player: int) -> PackedInt32Array:
+	var total := PackedInt32Array([0, 0, 0, 0])
+	for tile in map.tiles:
+		if tile.owner != player:
+			continue
+		var amounts := tile.yields()
+		for i in amounts.size():
+			total[i] += amounts[i]
 	return total
+
+
+## Gives a player every unowned tile among "cells".
+func _claim(player: int, cells: Array[Vector2i]) -> void:
+	for cell in cells:
+		if map.in_bounds(cell) and map.tile_at(cell).owner == Tile.NO_OWNER:
+			map.tile_at(cell).owner = player
+			map.tile_at(cell).collect_timer = 0.0
 
 
 # --- Requests from players (run on the host) ---------------------------------
@@ -103,6 +123,7 @@ func request_found_city(unit_id: int) -> void:
 	if unit.owner != player or unit.type != "settler" or not can_found_city(cell):
 		return
 	cities[_take_id()] = {"owner": player, "cell": cell, "training": "", "time_left": 0.0}
+	_claim(player, Hex.area(cell, 1))
 	units.erase(unit_id)
 
 
@@ -115,15 +136,15 @@ func request_train(city_id: int, type: String) -> void:
 	var info: Dictionary = Defs.UNITS[type]
 	if city.owner != player or city.training != "":
 		return
-	if stock[player].x < info.food or stock[player].y < info.wood:
+	if not players[player].can_afford(info.cost):
 		return
-	stock[player] -= Vector2(info.food, info.wood)
+	players[player].pay(info.cost)
 	city.training = type
 	city.time_left = info.train_time
 
 
 func _sender_index() -> int:
-	return peer_ids.find(multiplayer.get_remote_sender_id())
+	return _index_of_peer(multiplayer.get_remote_sender_id())
 
 
 # --- Simulation (host only) --------------------------------------------------
@@ -134,6 +155,7 @@ func _physics_process(delta: float) -> void:
 	_move_units(delta)
 	_fight(delta)
 	_run_cities(delta)
+	_collect(delta)
 
 	_snapshot_timer += delta
 	if _snapshot_timer >= SNAPSHOT_INTERVAL and multiplayer.get_peers().size() > 0:
@@ -169,13 +191,26 @@ func _fight(delta: float) -> void:
 
 func _run_cities(delta: float) -> void:
 	for city in cities.values():
-		stock[city.owner] += city_income(city) * delta
 		if city.training == "":
 			continue
 		city.time_left -= delta
 		if city.time_left <= 0.0:
 			_spawn_unit(city.owner, city.training, city.cell)
 			city.training = ""
+
+
+## Each owned tile pays its owner every 20 seconds, counted from when it was claimed.
+func _collect(delta: float) -> void:
+	for tile in map.tiles:
+		if tile.owner == Tile.NO_OWNER:
+			continue
+		tile.collect_timer += delta
+		if tile.collect_timer < Defs.COLLECT_INTERVAL:
+			continue
+		tile.collect_timer -= Defs.COLLECT_INTERVAL
+		var amounts := tile.yields()
+		for i in amounts.size():
+			players[tile.owner].resources[i] += amounts[i]
 
 
 func _spawn_unit(player: int, type: String, cell: Vector2i) -> void:
@@ -197,7 +232,12 @@ func _take_id() -> int:
 
 ## Squashes the state small enough to fit in one network packet.
 func _pack_state() -> PackedByteArray:
-	return var_to_bytes([units, cities, stock]).compress(FileAccess.COMPRESSION_GZIP)
+	var resources := players.map(func(player): return player.resources)
+	var owners := PackedByteArray()  # 0 = no owner, 1 = player 0, and so on
+	for tile in map.tiles:
+		owners.append(tile.owner + 1)
+	var state := [units, cities, resources, owners]
+	return var_to_bytes(state).compress(FileAccess.COMPRESSION_GZIP)
 
 
 @rpc("authority", "call_remote", "unreliable_ordered")
@@ -205,4 +245,7 @@ func receive_state(packed: PackedByteArray) -> void:
 	var state: Array = bytes_to_var(packed.decompress_dynamic(1 << 20, FileAccess.COMPRESSION_GZIP))
 	units = state[0]
 	cities = state[1]
-	stock = state[2]
+	for i in players.size():
+		players[i].resources = state[2][i]
+	for i in map.tiles.size():
+		map.tiles[i].owner = state[3][i] - 1
