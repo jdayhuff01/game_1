@@ -145,8 +145,7 @@ func _move_units(delta: float) -> void:
 	for unit in units.values():
 		if unit.path.is_empty():
 			continue
-		var terrain := map.terrain_at(_walking_from(unit.pos))
-		var step: float = Defs.UNITS[unit.type].speed * maxf(Defs.SPEED_ON[terrain], 0.5) * delta
+		var step: float = Defs.UNITS[unit.type].speed * delta
 		var goal := Hex.center(unit.path[0])
 		unit.pos = unit.pos.move_toward(goal, step)
 		if unit.pos == goal:

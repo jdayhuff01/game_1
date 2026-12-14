@@ -19,7 +19,7 @@ func _init(tile_values: Array) -> void:
 			var cell := Vector2i(x, y)
 			if not is_land(cell):
 				continue
-			astar.add_point(_point_id(cell), Hex.center(cell), 1.0 / Defs.SPEED_ON[terrain_at(cell)])
+			astar.add_point(_point_id(cell), Hex.center(cell))
 			for other in Hex.neighbors(cell):
 				if is_land(other) and astar.has_point(_point_id(other)):
 					astar.connect_points(_point_id(cell), _point_id(other))

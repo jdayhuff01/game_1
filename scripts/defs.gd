@@ -11,8 +11,6 @@ const MAP_SIZE := Vector2i(48, 32)  # in hexes
 
 # Picture used for the ground of each terrain (same order as the Terrain enum).
 const GROUND_TEXTURES := ["terrain/desert", "terrain/forest", "terrain/mountain", "terrain/plains", "water"]
-# Movement speed multiplier per terrain (same order as the Terrain enum).
-const SPEED_ON := [1.0, 0.6, 0.5, 1.0, 0.0]
 # What a city earns per second from its own hex and the six around it:
 # x = food, y = wood.
 const YIELDS := [
