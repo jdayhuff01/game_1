@@ -15,7 +15,8 @@ var zombies := {}  # id -> {pos, hp, path, target}. The guest only gets pos and 
 var time_to_collect := ResourceTypes.COLLECT_INTERVAL  # seconds until the next payout
 var settlements := {}  # id -> {owner, cell, hp, training, time_left}
 var clock := 0.0  # seconds since the match started
-var turrets := {}  # id -> {owner, cell, time_left}, where time_left 0 means finished
+var turrets := {}  # id -> {owner, cell, time_left, reload}, where time_left 0 means finished
+var bullets := {}  # id -> {pos, angle, target}. The guest only gets pos and angle.
 
 var _next_id := 1
 var _snapshot_timer := 0.0
@@ -185,7 +186,7 @@ func request_build_turret(cell: Vector2i) -> void:
 	if player < 0 or not can_build_on(player, cell) or not players[player].can_afford(Turret.COST):
 		return
 	players[player].pay(Turret.COST)
-	turrets[_take_id()] = {"owner": player, "cell": cell, "time_left": Turret.TRAIN_TIME}
+	turrets[_take_id()] = {"owner": player, "cell": cell, "time_left": Turret.TRAIN_TIME, "reload": 0.0}
 
 
 func _sender_index() -> int:
@@ -201,6 +202,7 @@ func _physics_process(delta: float) -> void:
 	_move_units(delta)
 	_spawn_zombies(delta)
 	_run_zombies(delta)
+	_run_bullets(delta)
 	_fight(delta)
 	_run_settlements(delta)
 	_run_turrets(delta)
@@ -251,10 +253,12 @@ func _fight(delta: float) -> void:
 
 # --- Zombies (host only) -----------------------------------------------------
 
-## A burst of zombies when night falls, then a steady stream until morning.
+## A burst of zombies when night falls, then a steady stream until morning,
+## when any still alive die.
 func _spawn_zombies(delta: float) -> void:
 	if not is_night():
 		_was_night = false
+		zombies.clear()
 		return
 	var count := 0  # how many to add near each settlement right now
 	if not _was_night:
@@ -355,10 +359,49 @@ func _run_settlements(delta: float) -> void:
 			settlement.training = ""
 
 
-## Counts down the turrets that are still being built.
+## Finishes building turrets, and fires the ones that are ready.
 func _run_turrets(delta: float) -> void:
 	for turret in turrets.values():
-		turret.time_left = maxf(turret.time_left - delta, 0.0)
+		if turret.time_left > 0.0:
+			turret.time_left = maxf(turret.time_left - delta, 0.0)
+			continue
+		turret.reload = maxf(turret.reload - delta, 0.0)
+		if turret.reload > 0.0:
+			continue
+		var from := Hex.center(turret.cell)
+		var target := _nearest_zombie(from, Turret.ATTACK_RANGE)
+		if target < 0:
+			continue  # stays loaded until something comes into range
+		bullets[_take_id()] = {"pos": from, "angle": from.angle_to_point(zombies[target].pos), "target": target}
+		turret.reload = 1.0 / Turret.ATTACK_SPEED
+
+
+## The id of the closest zombie within "reach" of a position, or -1 if there is none.
+func _nearest_zombie(pos: Vector2, reach: float) -> int:
+	var best := -1
+	for id in zombies:
+		var distance := pos.distance_to(zombies[id].pos)
+		if distance <= reach:
+			best = id
+			reach = distance  # from now on, only something closer counts
+	return best
+
+
+## Bullets follow their zombie and hurt it when they get there.
+func _run_bullets(delta: float) -> void:
+	for id in bullets.keys():
+		var bullet: Dictionary = bullets[id]
+		if not zombies.has(bullet.target):
+			bullets.erase(id)  # something else killed it first
+			continue
+		var zombie: Dictionary = zombies[bullet.target]
+		var step := Bullet.SPEED * delta
+		if bullet.pos.distance_to(zombie.pos) <= step:
+			zombie.hp -= Turret.DAMAGE
+			bullets.erase(id)
+		else:
+			bullet.angle = bullet.pos.angle_to_point(zombie.pos)
+			bullet.pos = bullet.pos.move_toward(zombie.pos, step)
 
 
 ## Every 20 seconds, all owned tiles pay their owners at once.
@@ -401,7 +444,11 @@ func _pack_state() -> PackedByteArray:
 	for id in zombies:
 		var zombie: Dictionary = zombies[id]
 		packed_zombies.append_array([id, zombie.pos.x, zombie.pos.y, zombie.hp])
-	var state := [units, settlements, resources, owners, time_to_collect, clock, turrets, packed_zombies]
+	var packed_bullets := PackedFloat32Array()  # id, x, y, angle, and so on
+	for id in bullets:
+		var bullet: Dictionary = bullets[id]
+		packed_bullets.append_array([id, bullet.pos.x, bullet.pos.y, bullet.angle])
+	var state := [units, settlements, resources, owners, time_to_collect, clock, turrets, packed_zombies, packed_bullets]
 	return var_to_bytes(state).compress(FileAccess.COMPRESSION_GZIP)
 
 
@@ -420,3 +467,6 @@ func receive_state(packed: PackedByteArray) -> void:
 	zombies = {}
 	for i in range(0, state[7].size(), 4):
 		zombies[int(state[7][i])] = {"pos": Vector2(state[7][i + 1], state[7][i + 2]), "hp": state[7][i + 3]}
+	bullets = {}
+	for i in range(0, state[8].size(), 4):
+		bullets[int(state[8][i])] = {"pos": Vector2(state[8][i + 1], state[8][i + 2]), "angle": state[8][i + 3]}

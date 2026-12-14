@@ -30,12 +30,13 @@ rounded up.
 ## Zombies
 When night falls a group of zombies appears near each settlement, on land nobody owns, and
 more keep arriving until morning. They walk to the nearest settlement and attack it. At 0 HP the settlement and its land are lost.
-Warriors attack zombies within range. Zombies that survive the night stay. Their numbers are
+Warriors attack zombies within range. All zombies die when day comes. Their numbers are
 in `scripts/constants/sprites/zombie.gd`.
 
 ## Turrets
 A turret costs 20 oil, 50 wood and 50 stone and takes 30 seconds to build, on a hex you own
-that has no settlement or turret. It does not shoot yet. Its numbers are in
+that has no settlement or turret. Once built it shoots the nearest zombie in range, one bullet
+a second. Turrets cannot be damaged yet. Its numbers are in
 `scripts/constants/buildables/defense/turret.gd`.
 
 ## Day and night

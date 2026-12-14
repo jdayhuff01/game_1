@@ -1,2 +1,5 @@
 res://scripts/game.gd
 res://scripts/constants/sprites/zombie.gd
+res://scripts/view.gd
+res://scripts/constants/buildables/defense/turret.gd
+res://scripts/constants/buildables/defense/bullet.gd

@@ -37,6 +37,7 @@ var _selected_outline := MeshInstance3D.new()
 var _build_menu := PopupMenu.new()  # the drop-down list of things to build
 var _turret_nodes := {}  # turret id -> {root, sprite}
 var _zombie_nodes := {}  # zombie id -> Sprite3D
+var _bullet_nodes := {}  # bullet id -> Sprite3D
 var _textures := {}
 
 
@@ -48,6 +49,7 @@ func _ready() -> void:
 	_textures["settlement"] = load(Settlement.SPRITE)
 	_textures["turret"] = load(Turret.SPRITE)
 	_textures["zombie"] = load(Zombie.SPRITE)
+	_textures["bullet"] = load(Bullet.SPRITE)
 	_textures["sun"] = load(DayNightSettings.DAY_ICON)
 	_textures["moon"] = load(DayNightSettings.NIGHT_ICON)
 
@@ -262,6 +264,7 @@ func _process(delta: float) -> void:
 	_update_settlements()
 	_update_turrets()
 	_update_zombies(delta)
+	_update_bullets(delta)
 	_update_build_choice()
 	_update_units(delta)
 	var hovered := _cell_under(get_viewport().get_mouse_position())
@@ -310,6 +313,27 @@ func _update_zombies(delta: float) -> void:
 			_zombie_nodes[id] = _add_sprite(self, "zombie", pos, Zombie.SIZE)
 		var sprite: Sprite3D = _zombie_nodes[id]
 		sprite.position = sprite.position.lerp(_to_3d(pos), minf(delta * 15.0, 1.0))
+
+
+func _update_bullets(delta: float) -> void:
+	for id in _bullet_nodes.keys():
+		if not game.bullets.has(id):
+			_bullet_nodes[id].queue_free()
+			_bullet_nodes.erase(id)
+	for id in game.bullets:
+		var bullet: Dictionary = game.bullets[id]
+		var target := _to_3d(bullet.pos, 0.35)  # about chest height
+		if not _bullet_nodes.has(id):
+			var made := _add_sprite(self, "bullet", bullet.pos, Bullet.SIZE)
+			# Unlike other sprites it lies flat, so it can point where it is going.
+			made.billboard = BaseMaterial3D.BILLBOARD_DISABLED
+			made.axis = Vector3.AXIS_Y
+			made.offset = Vector2.ZERO
+			made.position = target
+			_bullet_nodes[id] = made
+		var sprite: Sprite3D = _bullet_nodes[id]
+		sprite.position = sprite.position.lerp(target, minf(delta * 30.0, 1.0))
+		sprite.rotation.y = -bullet.angle  # the picture points to the right at 0
 
 
 ## Outlines the hex being built on and keeps the drop-down up to date.
