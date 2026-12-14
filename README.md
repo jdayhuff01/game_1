@@ -27,6 +27,12 @@ Building a settlement claims every unowned hex within `CLAIM_RADIUS` of it. Ever
 owned hex gives its owner oil, wood, stone and cows: each of its values times 10,
 rounded up.
 
+## Zombies
+When night falls a group of zombies appears near each settlement, on land nobody owns, and
+more keep arriving until morning. They walk to the nearest settlement and attack it. At 0 HP the settlement and its land are lost.
+Warriors attack zombies within range. Zombies that survive the night stay. Their numbers are
+in `scripts/constants/sprites/zombie.gd`.
+
 ## Turrets
 A turret costs 20 oil, 50 wood and 50 stone and takes 30 seconds to build, on a hex you own
 that has no settlement or turret. It does not shoot yet. Its numbers are in
@@ -34,8 +40,8 @@ that has no settlement or turret. It does not shoot yet. Its numbers are in
 
 ## Day and night
 A match starts in daytime and swaps between day and night every 5 minutes. The top right
-shows a sun or moon and the time left until the next swap. Night only
-darkens the screen for now. The length, fade time and colour are in
+shows a sun or moon and the time left until the next swap. Night darkens
+the screen and brings out zombies. The length, fade time and colour are in
 `scripts/constants/day_night.gd`.
 
 ## Play together over Tailscale

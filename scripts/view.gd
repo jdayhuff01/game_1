@@ -36,6 +36,7 @@ var _hover := MeshInstance3D.new()
 var _selected_outline := MeshInstance3D.new()
 var _build_menu := PopupMenu.new()  # the drop-down list of things to build
 var _turret_nodes := {}  # turret id -> {root, sprite}
+var _zombie_nodes := {}  # zombie id -> Sprite3D
 var _textures := {}
 
 
@@ -46,6 +47,7 @@ func _ready() -> void:
 		_textures[type] = load(Units.TYPES[type].SPRITE)
 	_textures["settlement"] = load(Settlement.SPRITE)
 	_textures["turret"] = load(Turret.SPRITE)
+	_textures["zombie"] = load(Zombie.SPRITE)
 	_textures["sun"] = load(DayNightSettings.DAY_ICON)
 	_textures["moon"] = load(DayNightSettings.NIGHT_ICON)
 
@@ -259,6 +261,7 @@ func _process(delta: float) -> void:
 		selected_settlement = -1
 	_update_settlements()
 	_update_turrets()
+	_update_zombies(delta)
 	_update_build_choice()
 	_update_units(delta)
 	var hovered := _cell_under(get_viewport().get_mouse_position())
@@ -294,6 +297,19 @@ func _update_turrets() -> void:
 			_turret_nodes[id] = {"root": root, "sprite": sprite}
 		# Dark until it has finished being built.
 		_turret_nodes[id].sprite.modulate = Color(1, 1, 1) if turret.time_left <= 0.0 else Color(0.4, 0.4, 0.4)
+
+
+func _update_zombies(delta: float) -> void:
+	for id in _zombie_nodes.keys():
+		if not game.zombies.has(id):
+			_zombie_nodes[id].queue_free()
+			_zombie_nodes.erase(id)
+	for id in game.zombies:
+		var pos: Vector2 = game.zombies[id].pos
+		if not _zombie_nodes.has(id):
+			_zombie_nodes[id] = _add_sprite(self, "zombie", pos, Zombie.SIZE)
+		var sprite: Sprite3D = _zombie_nodes[id]
+		sprite.position = sprite.position.lerp(_to_3d(pos), minf(delta * 15.0, 1.0))
 
 
 ## Outlines the hex being built on and keeps the drop-down up to date.
@@ -585,6 +601,9 @@ func _update_info() -> void:
 		if tile.owner != Tile.NO_OWNER:
 			owner_name = "you" if tile.owner == me else ("NPC" if game.players[tile.owner].is_npc() else "opponent")
 		lines.append("Hex gives %s    Owner: %s" % [_amount_text(tile.yields()), owner_name])
+		for settlement in game.settlements.values():
+			if settlement.cell == hovered:
+				lines.append("Settlement HP %d / %d" % [ceili(settlement.hp), Settlement.HP])
 		var turret_id := game.turret_at(hovered)
 		if turret_id >= 0:
 			var left: float = game.turrets[turret_id].time_left
@@ -613,16 +632,24 @@ func _amount_text(amounts) -> String:
 	return "nothing" if parts.is_empty() else ", ".join(parts)
 
 
+## A health bar above "pos", shown only once something has been hurt.
+func _draw_health(pos: Vector2, health: float) -> void:
+	if health >= 1.0:
+		return
+	var width := _screen_radius(pos) * 1.6
+	var top := _screen_of(pos) + Vector2(-width / 2, -width * 0.7)
+	_overlay.draw_rect(Rect2(top, Vector2(width, 5)), Color.BLACK)
+	_overlay.draw_rect(Rect2(top, Vector2(width * maxf(health, 0.0), 5)), Color.GREEN)
+
+
 func _draw_overlay() -> void:
 	for id in game.units:
 		var unit: Dictionary = game.units[id]
-		var health: float = unit.hp / Units.TYPES[unit.type].HP
-		if health < 1.0:
-			var pos := _drawn_pos(id)
-			var width := _screen_radius(pos) * 1.6
-			var top := _screen_of(pos) + Vector2(-width / 2, -width * 0.7)
-			_overlay.draw_rect(Rect2(top, Vector2(width, 5)), Color.BLACK)
-			_overlay.draw_rect(Rect2(top, Vector2(width * health, 5)), Color.GREEN)
+		_draw_health(_drawn_pos(id), unit.hp / Units.TYPES[unit.type].HP)
+	for zombie in game.zombies.values():
+		_draw_health(zombie.pos, zombie.hp / Zombie.HP)
+	for settlement in game.settlements.values():
+		_draw_health(Hex.center(settlement.cell), settlement.hp / Settlement.HP)
 
 	if _drag_start != null:
 		var mouse := get_viewport().get_mouse_position()

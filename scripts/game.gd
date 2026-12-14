@@ -11,13 +11,16 @@ var map: WorldMap
 var players: Array[Player] = []  # people first (index 0 is the host), then NPCs
 var starts: Array  # starting cell of each player
 var units := {}  # id -> {owner, type, pos, hp, path}
+var zombies := {}  # id -> {pos, hp, path, target}. The guest only gets pos and hp.
 var time_to_collect := ResourceTypes.COLLECT_INTERVAL  # seconds until the next payout
-var settlements := {}  # id -> {owner, cell, training, time_left}
+var settlements := {}  # id -> {owner, cell, hp, training, time_left}
 var clock := 0.0  # seconds since the match started
 var turrets := {}  # id -> {owner, cell, time_left}, where time_left 0 means finished
 
 var _next_id := 1
 var _snapshot_timer := 0.0
+var _was_night := false  # to notice the moment night falls
+var _spawn_progress := 0.0  # builds up at SPAWN_RATE; each whole 1 is a zombie
 
 
 ## "ids" has one network id per player, with 0 standing for an NPC.
@@ -154,9 +157,10 @@ func request_found_settlement(unit_id: int) -> void:
 	var cell := Hex.cell_at(unit.pos)
 	if unit.owner != player or unit.type != "settler" or not can_found_settlement(cell):
 		return
-	settlements[_take_id()] = {"owner": player, "cell": cell, "training": "", "time_left": 0.0}
+	settlements[_take_id()] = {"owner": player, "cell": cell, "hp": Settlement.HP, "training": "", "time_left": 0.0}
 	_claim(player, Hex.area(cell, Settlement.CLAIM_RADIUS))
 	units.erase(unit_id)
+	_retarget_zombies()
 
 
 @rpc("any_peer", "call_local", "reliable")
@@ -195,6 +199,8 @@ func _physics_process(delta: float) -> void:
 		return
 	clock += delta
 	_move_units(delta)
+	_spawn_zombies(delta)
+	_run_zombies(delta)
 	_fight(delta)
 	_run_settlements(delta)
 	_run_turrets(delta)
@@ -222,14 +228,121 @@ func _fight(delta: float) -> void:
 		var damage: float = Units.TYPES[unit.type].DAMAGE
 		if damage <= 0.0:
 			continue
+		var target_found := false
 		for other in units.values():
 			if other.owner != unit.owner and unit.pos.distance_to(other.pos) <= Units.TYPES[unit.type].ATTACK_RANGE:
 				other.hp -= damage * delta
+				target_found = true
 				break  # one target at a time
+		if target_found:
+			continue
+		for zombie in zombies.values():
+			if unit.pos.distance_to(zombie.pos) <= Units.TYPES[unit.type].ATTACK_RANGE:
+				zombie.hp -= damage * delta
+				break
 	# Remove the dead after everyone has swung, so neither side gets to hit first.
 	for id in units.keys():
 		if units[id].hp <= 0.0:
 			units.erase(id)
+	for id in zombies.keys():
+		if zombies[id].hp <= 0.0:
+			zombies.erase(id)
+
+
+# --- Zombies (host only) -----------------------------------------------------
+
+## A burst of zombies when night falls, then a steady stream until morning.
+func _spawn_zombies(delta: float) -> void:
+	if not is_night():
+		_was_night = false
+		return
+	var count := 0  # how many to add near each settlement right now
+	if not _was_night:
+		_was_night = true
+		_spawn_progress = 0.0
+		count = Zombie.INITIAL_SPAWN
+	else:
+		_spawn_progress += Zombie.SPAWN_RATE * delta
+		count = int(_spawn_progress)
+		_spawn_progress -= count
+	if count == 0:
+		return
+	# Shuffled, so no settlement is always first in line when near MAX_ALIVE.
+	var targets := settlements.values()
+	targets.shuffle()
+	for settlement in targets:
+		_spawn_zombies_near(settlement.cell, mini(count, Zombie.MAX_ALIVE - zombies.size()))
+
+
+## Puts zombies on random hexes that nobody owns, not too close and not too far.
+func _spawn_zombies_near(middle: Vector2i, count: int) -> void:
+	if count <= 0:
+		return
+	var cells := Hex.area(middle, Zombie.SPAWN_MAX_DISTANCE).filter(
+		func(cell): return map.is_land(cell) and map.tile_at(cell).owner == Tile.NO_OWNER \
+				and Hex.distance(cell, middle) >= Zombie.SPAWN_MIN_DISTANCE)
+	cells.shuffle()
+	for cell in cells:
+		# Skip hexes cut off by water, such as small islands.
+		if map.find_path(cell, middle).is_empty():
+			continue
+		zombies[_take_id()] = {"pos": Hex.center(cell), "hp": Zombie.HP, "path": [], "target": -1}
+		count -= 1
+		if count == 0:
+			return
+
+
+## Makes every zombie choose again, after a settlement appears or disappears.
+func _retarget_zombies() -> void:
+	for zombie in zombies.values():
+		zombie.target = -1
+
+
+## Heads for the nearest settlement that can be walked to.
+func _choose_target(zombie: Dictionary) -> void:
+	var from := _walking_from(zombie.pos)
+	var ids := settlements.keys()
+	ids.sort_custom(func(a, b):
+		return Hex.distance(from, settlements[a].cell) < Hex.distance(from, settlements[b].cell))
+	for id in ids:
+		var path := map.find_path(from, settlements[id].cell)
+		if not path.is_empty() or from == settlements[id].cell:
+			zombie.target = id
+			zombie.path = path
+			return
+	zombie.target = -2  # nowhere to go until the settlements change
+	zombie.path = []
+
+
+func _run_zombies(delta: float) -> void:
+	for zombie in zombies.values():
+		if zombie.target == -1:
+			_choose_target(zombie)
+		if not settlements.has(zombie.target):
+			continue
+		var settlement: Dictionary = settlements[zombie.target]
+		if zombie.pos.distance_to(Hex.center(settlement.cell)) <= Zombie.ATTACK_RANGE:
+			settlement.hp -= Zombie.DAMAGE * delta
+			if settlement.hp <= 0.0:
+				_destroy_settlement(zombie.target)
+		elif not zombie.path.is_empty():
+			var goal := Hex.center(zombie.path[0])
+			zombie.pos = zombie.pos.move_toward(goal, Zombie.SPEED * delta)
+			if zombie.pos == goal:
+				zombie.path.remove_at(0)
+
+
+## The owner loses the settlement and the land around it.
+func _destroy_settlement(id: int) -> void:
+	var lost: Dictionary = settlements[id]
+	settlements.erase(id)
+	for cell in Hex.area(lost.cell, Settlement.CLAIM_RADIUS):
+		if map.in_bounds(cell) and map.tile_at(cell).owner == lost.owner:
+			map.tile_at(cell).owner = Tile.NO_OWNER
+	# Hand back any of those hexes that another settlement also covers.
+	for other in settlements.values():
+		_claim(other.owner, Hex.area(other.cell, Settlement.CLAIM_RADIUS))
+	_retarget_zombies()
 
 
 func _run_settlements(delta: float) -> void:
@@ -283,7 +396,12 @@ func _pack_state() -> PackedByteArray:
 	var owners := PackedByteArray()  # 0 = no owner, 1 = player 0, and so on
 	for tile in map.tiles:
 		owners.append(tile.owner + 1)
-	var state := [units, settlements, resources, owners, time_to_collect, clock, turrets]
+	# Zombies go as a flat list (id, x, y, hp, id, x, y, hp...) to keep this small.
+	var packed_zombies := PackedFloat32Array()
+	for id in zombies:
+		var zombie: Dictionary = zombies[id]
+		packed_zombies.append_array([id, zombie.pos.x, zombie.pos.y, zombie.hp])
+	var state := [units, settlements, resources, owners, time_to_collect, clock, turrets, packed_zombies]
 	return var_to_bytes(state).compress(FileAccess.COMPRESSION_GZIP)
 
 
@@ -299,3 +417,6 @@ func receive_state(packed: PackedByteArray) -> void:
 	time_to_collect = state[4]
 	clock = state[5]
 	turrets = state[6]
+	zombies = {}
+	for i in range(0, state[7].size(), 4):
+		zombies[int(state[7][i])] = {"pos": Vector2(state[7][i + 1], state[7][i + 2]), "hp": state[7][i + 3]}
