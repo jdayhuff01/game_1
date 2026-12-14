@@ -11,6 +11,7 @@ var map: WorldMap
 var players: Array[Player] = []  # people first (index 0 is the host), then NPCs
 var starts: Array  # starting cell of each player
 var units := {}  # id -> {owner, type, pos, hp, path}
+var time_to_collect := Defs.COLLECT_INTERVAL  # seconds until the next payout
 var cities := {}  # id -> {owner, cell, training, time_left}
 
 var _next_id := 1
@@ -60,7 +61,8 @@ func can_found_city(cell: Vector2i) -> bool:
 
 ## What a player collects every 20 seconds from all the tiles they own.
 func income_of(player: int) -> PackedInt32Array:
-	var total := PackedInt32Array([0, 0, 0, 0])
+	var total := PackedInt32Array()
+	total.resize(Defs.RESOURCE_NAMES.size())  # all zeros
 	for tile in map.tiles:
 		if tile.owner != player:
 			continue
@@ -75,7 +77,6 @@ func _claim(player: int, cells: Array[Vector2i]) -> void:
 	for cell in cells:
 		if map.in_bounds(cell) and map.tile_at(cell).owner == Tile.NO_OWNER:
 			map.tile_at(cell).owner = player
-			map.tile_at(cell).collect_timer = 0.0
 
 
 # --- Requests from players (run on the host) ---------------------------------
@@ -199,18 +200,16 @@ func _run_cities(delta: float) -> void:
 			city.training = ""
 
 
-## Each owned tile pays its owner every 20 seconds, counted from when it was claimed.
+## Every 20 seconds, all owned tiles pay their owners at once.
 func _collect(delta: float) -> void:
-	for tile in map.tiles:
-		if tile.owner == Tile.NO_OWNER:
-			continue
-		tile.collect_timer += delta
-		if tile.collect_timer < Defs.COLLECT_INTERVAL:
-			continue
-		tile.collect_timer -= Defs.COLLECT_INTERVAL
-		var amounts := tile.yields()
-		for i in amounts.size():
-			players[tile.owner].resources[i] += amounts[i]
+	time_to_collect -= delta
+	if time_to_collect > 0.0:
+		return
+	time_to_collect += Defs.COLLECT_INTERVAL
+	for i in players.size():
+		var amounts := income_of(i)
+		for r in amounts.size():
+			players[i].resources[r] += amounts[r]
 
 
 func _spawn_unit(player: int, type: String, cell: Vector2i) -> void:
@@ -236,7 +235,7 @@ func _pack_state() -> PackedByteArray:
 	var owners := PackedByteArray()  # 0 = no owner, 1 = player 0, and so on
 	for tile in map.tiles:
 		owners.append(tile.owner + 1)
-	var state := [units, cities, resources, owners]
+	var state := [units, cities, resources, owners, time_to_collect]
 	return var_to_bytes(state).compress(FileAccess.COMPRESSION_GZIP)
 
 
@@ -249,3 +248,4 @@ func receive_state(packed: PackedByteArray) -> void:
 		players[i].resources = state[2][i]
 	for i in map.tiles.size():
 		map.tiles[i].owner = state[3][i] - 1
+	time_to_collect = state[4]

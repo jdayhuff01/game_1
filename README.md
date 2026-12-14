@@ -53,6 +53,7 @@ game real time.
 | `scripts/defs.gd` | All the balance numbers |
 | `art/` | 16x16 PNG sprites (units, city, water) |
 | `art/terrain/` | Ground textures for the four land types |
+| `art/resources/` | Icons for the top bar |
 | `tools/make_sprites.gd` | Made the starter sprites |
 
 The host's PC is the referee. When you right click, your game does not move the

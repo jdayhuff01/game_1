@@ -10,6 +10,7 @@ const DRAG_THRESHOLD := 6.0  # pixels the mouse must move to count as a drag
 const CAMERA_TILT := 50.0  # degrees looking down; 90 would be straight down
 const ZOOM_MIN := 6.0
 const ZOOM_MAX := 24.0
+const TOP_BAR_HEIGHT := 48.0  # pixels
 
 var game: Game
 var selected_units: Array = []
@@ -19,6 +20,9 @@ var _camera := Camera3D.new()
 var _focus := Vector2.ZERO  # the spot on the ground the camera looks at
 var _zoom := 12.0  # how far away the camera is
 var _info := Label.new()
+var _info_panel := PanelContainer.new()
+var _countdown := Label.new()
+var _resource_labels: Array[Label] = []  # the numbers in the top bar
 var _overlay := Control.new()  # flat drawing on top: health bars and drag box
 var _drag_start = null  # where the left mouse button went down, or null
 var _right_start = null  # where the right mouse button went down, or null
@@ -51,12 +55,54 @@ func _ready() -> void:
 	_overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
 	_overlay.draw.connect(_draw_overlay)
 	layer.add_child(_overlay)
-	var panel := PanelContainer.new()
-	panel.position = Vector2(8, 8)
+	var panel := _info_panel
+	panel.position = Vector2(8, TOP_BAR_HEIGHT + 8)
 	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	panel.add_child(_info)
 	layer.add_child(panel)
+	_build_top_bar(layer)
 	add_child(layer)
+
+
+## A bar across the top of the screen with an icon and a number per resource.
+func _build_top_bar(layer: CanvasLayer) -> void:
+	var bar := PanelContainer.new()
+	bar.set_anchors_preset(Control.PRESET_TOP_WIDE)
+	bar.custom_minimum_size.y = TOP_BAR_HEIGHT
+	bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var background := StyleBoxFlat.new()
+	background.bg_color = Color("1b2430")
+	background.border_color = Color("5a4a2f")
+	background.border_width_bottom = 3
+	background.content_margin_left = 12
+	bar.add_theme_stylebox_override("panel", background)
+	layer.add_child(bar)
+
+	var row := HBoxContainer.new()  # lays its children out left to right
+	row.add_theme_constant_override("separation", 28)
+	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	bar.add_child(row)
+
+	for icon_name in Defs.RESOURCE_ICONS:
+		var item := HBoxContainer.new()
+		item.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		row.add_child(item)
+		var icon := TextureRect.new()
+		icon.texture = load("res://art/resources/%s.png" % icon_name)
+		icon.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		icon.custom_minimum_size = Vector2(32, 32)  # 16x16 picture at double size
+		icon.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		icon.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+		icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		item.add_child(icon)
+		var number := Label.new()
+		number.add_theme_font_size_override("font_size", 20)
+		item.add_child(number)
+		_resource_labels.append(number)
+
+	_countdown.add_theme_font_size_override("font_size", 20)
+	_countdown.add_theme_color_override("font_color", Color("e8d36a"))
+	row.add_child(_countdown)
 
 
 # --- Building the world (once, at the start) ---------------------------------
@@ -291,6 +337,9 @@ func _screen_radius(pos: Vector2) -> float:
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
 		var mouse: Vector2 = event.position
+		# Clicks on the top bar must not reach the map hidden behind it.
+		if event.pressed and mouse.y < TOP_BAR_HEIGHT:
+			return
 		if event.button_index == MOUSE_BUTTON_LEFT:
 			if event.pressed:
 				_drag_start = mouse
@@ -355,16 +404,16 @@ func _select(box: Rect2) -> void:
 func _update_info() -> void:
 	var me := game.my_index()
 	var income := game.income_of(me)
-	var amounts := []
-	for i in Defs.RESOURCE_NAMES.size():
-		amounts.append("%s %d (+%d)" % [Defs.RESOURCE_NAMES[i], game.players[me].resources[i], income[i]])
-	var lines := [
-		"    ".join(amounts),
-		"(+) is collected every %d s" % Defs.COLLECT_INTERVAL,
-		"Left click / drag: select    Right click: move    Right drag: camera    Wheel: zoom",
-	]
-	var hovered := _cell_under(get_viewport().get_mouse_position())
-	if game.map.in_bounds(hovered):
+	for i in _resource_labels.size():
+		var text := str(game.players[me].resources[i])
+		if income[i] > 0:
+			text += "  +%d" % income[i]  # what the next payout adds
+		_resource_labels[i].text = text
+	_countdown.text = "Next in %d s" % ceili(game.time_to_collect)
+	var lines := []
+	var mouse := get_viewport().get_mouse_position()
+	var hovered := _cell_under(mouse)
+	if mouse.y > TOP_BAR_HEIGHT and game.map.in_bounds(hovered):
 		var tile := game.map.tile_at(hovered)
 		var owner_name := "nobody"
 		if tile.owner != Tile.NO_OWNER:
@@ -382,6 +431,7 @@ func _update_info() -> void:
 	elif selected_units.any(func(id): return game.units[id].type == "settler"):
 		lines.append("[B] Build a city here")
 	_info.text = "\n".join(lines)
+	_info_panel.visible = not lines.is_empty()
 
 
 ## Turns [oil, wood, stone, cows] into text, leaving out the zeros.

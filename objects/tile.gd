@@ -8,7 +8,6 @@ var cell: Vector2i  # its column and row
 var values: PackedFloat32Array  # [desert, forest, mountain, plains], empty for water
 var terrain: int  # a Defs.Terrain value
 var owner := NO_OWNER  # index into Game.players
-var collect_timer := 0.0  # seconds since the owner last collected
 
 
 func _init(tile_cell: Vector2i, tile_values: PackedFloat32Array) -> void:

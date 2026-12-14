@@ -4,7 +4,7 @@ extends RefCounted
 
 var peer_id: int  # which computer they play on; 0 means an NPC
 var color: Color
-var resources := PackedInt32Array(Defs.STARTING_RESOURCES)  # [oil, wood, stone, cows]
+var resources := PackedInt32Array(Defs.STARTING_RESOURCES)  # [oil, wood, stone, cows, gold]
 
 
 func _init(player_peer_id: int, player_color: Color) -> void:
