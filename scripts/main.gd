@@ -52,7 +52,7 @@ func _add_button(parent: Node, text: String, action: Callable) -> void:
 
 func host() -> void:
 	var peer := ENetMultiplayerPeer.new()
-	if peer.create_server(Defs.PORT, 1) != OK:
+	if peer.create_server(NetworkSettings.PORT, 1) != OK:
 		_status.text = "Could not host. Is the game already hosting on this PC?"
 		return
 	multiplayer.multiplayer_peer = peer
@@ -72,7 +72,7 @@ func _is_tailscale_ip(address: String) -> bool:
 
 func join(address: String) -> void:
 	var peer := ENetMultiplayerPeer.new()
-	if address.is_empty() or peer.create_client(address, Defs.PORT) != OK:
+	if address.is_empty() or peer.create_client(address, NetworkSettings.PORT) != OK:
 		_status.text = "Type the host's IP address first."
 		return
 	multiplayer.multiplayer_peer = peer
@@ -90,9 +90,9 @@ func _start_match(ids: Array) -> void:
 	while true:
 		var values := WorldMap.generate(randi())
 		var map := WorldMap.new(values)
-		var middle := Defs.MAP_SIZE.y / 2
+		var middle := MapSettings.SIZE.y / 2
 		var left := map.nearest_land(Vector2i(6, middle))
-		var right := map.nearest_land(Vector2i(Defs.MAP_SIZE.x - 7, middle))
+		var right := map.nearest_land(Vector2i(MapSettings.SIZE.x - 7, middle))
 		# Retry until the two players can reach each other on foot.
 		if not map.find_path(left, right).is_empty():
 			begin_match.rpc(values, [left, right], ids)

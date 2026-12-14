@@ -1,9 +1,0 @@
-res://scripts/defs.gd
-res://scripts/game.gd
-res://scripts/view.gd
-res://scripts/world_map.gd
-res://tools/make_sprites.gd
-res://main.tscn
-res://scripts/main.gd
-res://objects/player.gd
-res://objects/tile.gd

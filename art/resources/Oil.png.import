@@ -3,15 +3,15 @@
 importer="texture"
 type="CompressedTexture2D"
 uid="uid://dv5b71omnh1ue"
-path="res://.godot/imported/Oil.png-20b2c0b48ee480a792e999e846c0ad7a.ctex"
+path="res://.godot/imported/oil.png-bcc60a94b91b840f51643a8e8596a543.ctex"
 metadata={
 "vram_texture": false
 }
 
 [deps]
 
-source_file="res://art/resources/Oil.png"
-dest_files=["res://.godot/imported/Oil.png-20b2c0b48ee480a792e999e846c0ad7a.ctex"]
+source_file="res://art/resources/oil.png"
+dest_files=["res://.godot/imported/oil.png-bcc60a94b91b840f51643a8e8596a543.ctex"]
 
 [params]
 

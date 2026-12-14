@@ -6,7 +6,7 @@ const NO_OWNER := -1
 
 var cell: Vector2i  # its column and row
 var values: PackedFloat32Array  # [desert, forest, mountain, plains], empty for water
-var terrain: int  # a Defs.Terrain value
+var terrain: int  # a TerrainTypes.Type value
 var owner := NO_OWNER  # index into Game.players
 
 
@@ -17,7 +17,7 @@ func _init(tile_cell: Vector2i, tile_values: PackedFloat32Array) -> void:
 
 
 func is_land() -> bool:
-	return terrain != Defs.Terrain.WATER
+	return terrain != TerrainTypes.Type.WATER
 
 
 ## What the owner gets each time: each value times 10, rounded up.
@@ -32,7 +32,7 @@ func yields() -> PackedInt32Array:
 ## The terrain of a hex is whichever of its values is highest.
 func _highest_value() -> int:
 	if values.is_empty():
-		return Defs.Terrain.WATER
+		return TerrainTypes.Type.WATER
 	var best := 0
 	for i in range(1, values.size()):
 		if values[i] > values[best]:

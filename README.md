@@ -50,9 +50,9 @@ game real time.
 | `objects/tile.gd` | The `Tile` class: one hex of the map |
 | `objects/player.gd` | The `Player` class: a person or NPC and their resources |
 | `scripts/world_map.gd` | Random map and pathfinding |
-| `scripts/defs.gd` | All the balance numbers |
-| `art/` | 16x16 PNG sprites (units, city, water) |
-| `art/terrain/` | Ground textures for the four land types |
+| `scripts/constants/` | Numbers and picture paths, one file per thing |
+| `art/` | 16x16 PNG sprites (units, city) |
+| `art/terrain/` | Ground textures for land and water |
 | `art/resources/` | Icons for the top bar |
 | `tools/make_sprites.gd` | Made the starter sprites |
 

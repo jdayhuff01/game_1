@@ -11,7 +11,7 @@ var map: WorldMap
 var players: Array[Player] = []  # people first (index 0 is the host), then NPCs
 var starts: Array  # starting cell of each player
 var units := {}  # id -> {owner, type, pos, hp, path}
-var time_to_collect := Defs.COLLECT_INTERVAL  # seconds until the next payout
+var time_to_collect := ResourceTypes.COLLECT_INTERVAL  # seconds until the next payout
 var cities := {}  # id -> {owner, cell, training, time_left}
 
 var _next_id := 1
@@ -23,7 +23,7 @@ func setup(tile_values: Array, start_cells: Array, ids: Array) -> void:
 	map = WorldMap.new(tile_values)
 	starts = start_cells
 	for i in ids.size():
-		var color: Color = Defs.NPC_COLOR if ids[i] == 0 else Defs.PLAYER_COLORS[i]
+		var color: Color = PlayerSettings.NPC_COLOR if ids[i] == 0 else PlayerSettings.COLORS[i]
 		players.append(Player.new(ids[i], color))
 	if multiplayer.is_server():
 		# Only players with a starting cell begin with units.
@@ -54,7 +54,7 @@ func can_found_city(cell: Vector2i) -> bool:
 	if not map.is_land(cell):
 		return false
 	for city in cities.values():
-		if Hex.distance(city.cell, cell) < Defs.MIN_CITY_DISTANCE:
+		if Hex.distance(city.cell, cell) < City.MIN_DISTANCE:
 			return false
 	return true
 
@@ -62,7 +62,7 @@ func can_found_city(cell: Vector2i) -> bool:
 ## What a player collects every 20 seconds from all the tiles they own.
 func income_of(player: int) -> PackedInt32Array:
 	var total := PackedInt32Array()
-	total.resize(Defs.RESOURCE_NAMES.size())  # all zeros
+	total.resize(ResourceTypes.NAMES.size())  # all zeros
 	for tile in map.tiles:
 		if tile.owner != player:
 			continue
@@ -124,24 +124,24 @@ func request_found_city(unit_id: int) -> void:
 	if unit.owner != player or unit.type != "settler" or not can_found_city(cell):
 		return
 	cities[_take_id()] = {"owner": player, "cell": cell, "training": "", "time_left": 0.0}
-	_claim(player, Hex.area(cell, 1))
+	_claim(player, Hex.area(cell, City.CLAIM_RADIUS))
 	units.erase(unit_id)
 
 
 @rpc("any_peer", "call_local", "reliable")
 func request_train(city_id: int, type: String) -> void:
 	var player := _sender_index()
-	if not cities.has(city_id) or not Defs.UNITS.has(type):
+	if not cities.has(city_id) or not Units.TYPES.has(type):
 		return
 	var city: Dictionary = cities[city_id]
-	var info: Dictionary = Defs.UNITS[type]
+	var info: GDScript = Units.TYPES[type]
 	if city.owner != player or city.training != "":
 		return
-	if not players[player].can_afford(info.cost):
+	if not players[player].can_afford(info.COST):
 		return
-	players[player].pay(info.cost)
+	players[player].pay(info.COST)
 	city.training = type
-	city.time_left = info.train_time
+	city.time_left = info.TRAIN_TIME
 
 
 func _sender_index() -> int:
@@ -168,7 +168,7 @@ func _move_units(delta: float) -> void:
 	for unit in units.values():
 		if unit.path.is_empty():
 			continue
-		var step: float = Defs.UNITS[unit.type].speed * delta
+		var step: float = Units.TYPES[unit.type].SPEED * delta
 		var goal := Hex.center(unit.path[0])
 		unit.pos = unit.pos.move_toward(goal, step)
 		if unit.pos == goal:
@@ -177,11 +177,11 @@ func _move_units(delta: float) -> void:
 
 func _fight(delta: float) -> void:
 	for unit in units.values():
-		var damage: float = Defs.UNITS[unit.type].damage
+		var damage: float = Units.TYPES[unit.type].DAMAGE
 		if damage <= 0.0:
 			continue
 		for other in units.values():
-			if other.owner != unit.owner and unit.pos.distance_to(other.pos) <= Defs.ATTACK_RANGE:
+			if other.owner != unit.owner and unit.pos.distance_to(other.pos) <= Units.TYPES[unit.type].ATTACK_RANGE:
 				other.hp -= damage * delta
 				break  # one target at a time
 	# Remove the dead after everyone has swung, so neither side gets to hit first.
@@ -205,7 +205,7 @@ func _collect(delta: float) -> void:
 	time_to_collect -= delta
 	if time_to_collect > 0.0:
 		return
-	time_to_collect += Defs.COLLECT_INTERVAL
+	time_to_collect += ResourceTypes.COLLECT_INTERVAL
 	for i in players.size():
 		var amounts := income_of(i)
 		for r in amounts.size():
@@ -217,7 +217,7 @@ func _spawn_unit(player: int, type: String, cell: Vector2i) -> void:
 		"owner": player,
 		"type": type,
 		"pos": Hex.center(cell),
-		"hp": Defs.UNITS[type].hp,
+		"hp": Units.TYPES[type].HP,
 		"path": [],
 	}
 

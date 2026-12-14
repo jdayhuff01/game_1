@@ -35,8 +35,11 @@ var _textures := {}
 
 
 func _ready() -> void:
-	for sprite_name in Defs.GROUND_TEXTURES + Defs.UNITS.keys() + ["city"]:
-		_textures[sprite_name] = load("res://art/%s.png" % sprite_name)
+	for texture_name in TerrainTypes.TEXTURES:
+		_textures[texture_name] = load("res://art/%s.png" % texture_name)
+	for type in Units.TYPES:
+		_textures[type] = load(Units.TYPES[type].SPRITE)
+	_textures["city"] = load(City.SPRITE)
 
 	RenderingServer.set_default_clear_color(Color("14202c"))
 	_build_ground()
@@ -83,7 +86,7 @@ func _build_top_bar(layer: CanvasLayer) -> void:
 	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	bar.add_child(row)
 
-	for icon_name in Defs.RESOURCE_ICONS:
+	for icon_name in ResourceTypes.ICONS:
 		var item := HBoxContainer.new()
 		item.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		row.add_child(item)
@@ -109,7 +112,7 @@ func _build_top_bar(layer: CanvasLayer) -> void:
 
 ## One mesh for each terrain type, made of all the hexes of that type.
 func _build_ground() -> void:
-	for terrain in Defs.GROUND_TEXTURES.size():
+	for terrain in TerrainTypes.TEXTURES.size():
 		var surface := SurfaceTool.new()
 		surface.begin(Mesh.PRIMITIVE_TRIANGLES)
 		var count := 0
@@ -126,7 +129,7 @@ func _build_ground() -> void:
 		if count == 0:
 			continue
 		var material := _flat_material(Color.WHITE)
-		material.albedo_texture = _textures[Defs.GROUND_TEXTURES[terrain]]
+		material.albedo_texture = _textures[TerrainTypes.TEXTURES[terrain]]
 		material.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST
 		var ground := MeshInstance3D.new()
 		ground.mesh = surface.commit()
@@ -148,8 +151,8 @@ func _build_ground() -> void:
 
 func _all_cells() -> Array[Vector2i]:
 	var cells: Array[Vector2i] = []
-	for y in Defs.MAP_SIZE.y:
-		for x in Defs.MAP_SIZE.x:
+	for y in MapSettings.SIZE.y:
+		for x in MapSettings.SIZE.x:
 			cells.append(Vector2i(x, y))
 	return cells
 
@@ -228,7 +231,7 @@ func _drag_camera(from: Vector2, to: Vector2) -> void:
 
 
 func _place_camera() -> void:
-	var map_size := Vector2(Defs.MAP_SIZE.x + 0.5, Defs.MAP_SIZE.y * Hex.ROW_HEIGHT)
+	var map_size := Vector2(MapSettings.SIZE.x + 0.5, MapSettings.SIZE.y * Hex.ROW_HEIGHT)
 	_focus = _focus.clamp(Vector2(4, 3), map_size - Vector2(4, 3))
 	var tilt := deg_to_rad(CAMERA_TILT)
 	_camera.position = _to_3d(_focus) + Vector3(0, sin(tilt), cos(tilt)) * _zoom
@@ -255,7 +258,7 @@ func _update_cities() -> void:
 			nodes.selected = selected
 			var color: Color = Color.WHITE if selected else game.players[city.owner].color
 			# The border surrounds the tiles the city collects food and wood from.
-			var worked := Hex.area(city.cell, 1).filter(game.map.in_bounds)
+			var worked := Hex.area(city.cell, City.CLAIM_RADIUS).filter(game.map.in_bounds)
 			nodes.border.mesh = _outline_mesh(worked, color, 0.08)
 
 
@@ -426,8 +429,8 @@ func _update_info() -> void:
 		else:
 			for i in 2:
 				var type: String = ["warrior", "settler"][i]
-				var info: Dictionary = Defs.UNITS[type]
-				lines.append("[%d] Train %s (%s)" % [i + 1, type, _amount_text(info.cost)])
+				var info: GDScript = Units.TYPES[type]
+				lines.append("[%d] Train %s (%s)" % [i + 1, type, _amount_text(info.COST)])
 	elif selected_units.any(func(id): return game.units[id].type == "settler"):
 		lines.append("[B] Build a city here")
 	_info.text = "\n".join(lines)
@@ -439,14 +442,14 @@ func _amount_text(amounts) -> String:
 	var parts := []
 	for i in amounts.size():
 		if amounts[i] > 0:
-			parts.append("%d %s" % [amounts[i], Defs.RESOURCE_NAMES[i].to_lower()])
+			parts.append("%d %s" % [amounts[i], ResourceTypes.NAMES[i].to_lower()])
 	return "nothing" if parts.is_empty() else ", ".join(parts)
 
 
 func _draw_overlay() -> void:
 	for id in game.units:
 		var unit: Dictionary = game.units[id]
-		var health: float = unit.hp / Defs.UNITS[unit.type].hp
+		var health: float = unit.hp / Units.TYPES[unit.type].HP
 		if health < 1.0:
 			var pos := _drawn_pos(id)
 			var width := _screen_radius(pos) * 1.6

@@ -9,11 +9,11 @@ var astar := AStar2D.new()  # finds routes between connected points
 ## "tile_values" is what generate() returns: one array of values per hex.
 func _init(tile_values: Array) -> void:
 	for i in tile_values.size():
-		var cell := Vector2i(i % Defs.MAP_SIZE.x, i / Defs.MAP_SIZE.x)
+		var cell := Vector2i(i % MapSettings.SIZE.x, i / MapSettings.SIZE.x)
 		tiles.append(Tile.new(cell, tile_values[i]))
 	# One point for each land hex, joined to its land neighbours.
-	for y in Defs.MAP_SIZE.y:
-		for x in Defs.MAP_SIZE.x:
+	for y in MapSettings.SIZE.y:
+		for x in MapSettings.SIZE.x:
 			var cell := Vector2i(x, y)
 			if not is_land(cell):
 				continue
@@ -24,7 +24,7 @@ func _init(tile_values: Array) -> void:
 
 
 func _point_id(cell: Vector2i) -> int:
-	return cell.y * Defs.MAP_SIZE.x + cell.x
+	return cell.y * MapSettings.SIZE.x + cell.x
 
 
 static func generate(map_seed: int) -> Array:
@@ -35,8 +35,8 @@ static func generate(map_seed: int) -> Array:
 		noises.append(_make_noise(map_seed + 1 + i, 0.1))
 
 	var data := []
-	for y in Defs.MAP_SIZE.y:
-		for x in Defs.MAP_SIZE.x:
+	for y in MapSettings.SIZE.y:
+		for x in MapSettings.SIZE.x:
 			var entry := PackedFloat32Array()
 			if water.get_noise_2d(x, y) >= -0.25:
 				for noise in noises:
@@ -55,7 +55,7 @@ static func _make_noise(noise_seed: int, frequency: float) -> FastNoiseLite:
 
 
 func in_bounds(cell: Vector2i) -> bool:
-	return Rect2i(Vector2i.ZERO, Defs.MAP_SIZE).has_point(cell)
+	return Rect2i(Vector2i.ZERO, MapSettings.SIZE).has_point(cell)
 
 
 ## The Tile object for a hex. The cell must be on the map.
@@ -78,8 +78,8 @@ func is_land(cell: Vector2i) -> bool:
 
 func nearest_land(target: Vector2i) -> Vector2i:
 	var best := Vector2i(-1, -1)
-	for y in Defs.MAP_SIZE.y:
-		for x in Defs.MAP_SIZE.x:
+	for y in MapSettings.SIZE.y:
+		for x in MapSettings.SIZE.x:
 			var cell := Vector2i(x, y)
 			if is_land(cell) and (best.x < 0 or cell.distance_squared_to(target) < best.distance_squared_to(target)):
 				best = cell
@@ -93,7 +93,7 @@ func find_path(from: Vector2i, to: Vector2i) -> Array[Vector2i]:
 	if not is_land(from) or not is_land(to):
 		return path
 	for id in astar.get_id_path(_point_id(from), _point_id(to)):
-		path.append(Vector2i(id % Defs.MAP_SIZE.x, id / Defs.MAP_SIZE.x))
+		path.append(Vector2i(id % MapSettings.SIZE.x, id / MapSettings.SIZE.x))
 	if not path.is_empty():
 		path.remove_at(0)
 	return path

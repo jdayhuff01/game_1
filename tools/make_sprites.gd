@@ -13,7 +13,7 @@ const COLORS := {
 }
 
 const SPRITES := {
-	"water": [
+	"terrain/water": [
 		"wwwwwwwwwwwwwwww", "wwwwwwwwwwwwwwww", "wwWWwwwwwwwwwwww", "wWwwWwwwwwwwwwww",
 		"wwwwwwwwwwwwwwww", "wwwwwwwwwwWWwwww", "wwwwwwwwwWwwWwww", "wwwwwwwwwwwwwwww",
 		"wwwwwwwwwwwwwwww", "wwwwWWwwwwwwwwww", "wwwWwwWwwwwwwwww", "wwwwwwwwwwwwwwww",
