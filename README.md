@@ -11,9 +11,12 @@ Hex tiles on a 3D ground, with 2D pixel sprites standing on them.
 ## Controls
 | Input | Action |
 |---|---|
-| Left click / drag | Select your units, or click your settlement |
-| Right click | Move selected units |
-| B | Settler builds a settlement |
+| Left click your unit or settlement | Select it |
+| Drag a box | Select the units inside it |
+| Left click elsewhere | Move selected units there |
+| Esc (or drag a box over empty ground) | Deselect |
+| Right click your settler | Build menu: settlement |
+| Right click an empty hex you own | Build menu: turret |
 | 1 / 2 | Selected settlement trains a warrior / settler |
 | Hold the scroll wheel down and drag | Move the camera |
 | Mouse wheel | Zoom |
@@ -22,6 +25,11 @@ Hex tiles on a 3D ground, with 2D pixel sprites standing on them.
 Building a settlement claims every unowned hex within `CLAIM_RADIUS` of it. Every 20 seconds each
 owned hex gives its owner oil, wood, stone and cows: each of its values times 10,
 rounded up.
+
+## Turrets
+A turret costs 20 oil, 50 wood and 50 stone and takes 30 seconds to build, on a hex you own
+that has no settlement or turret. It does not shoot yet. Its numbers are in
+`scripts/constants/buildables/defense/turret.gd`.
 
 ## Day and night
 A match starts in daytime and swaps between day and night every 5 minutes. The top right

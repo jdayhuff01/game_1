@@ -1,6 +1,7 @@
 class_name City
 
 const SPRITE := "res://art/buildables/states/city.png"
+const SIZE := 1.0  # how big it is drawn; 1 is the width of a hex
 const MIN_DISTANCE := 4  # hexes between cities
 const HP := 100.0
 const COST := [0, 100, 100, 0]

@@ -14,6 +14,8 @@ const TOP_BAR_HEIGHT := 48.0  # pixels
 var game: Game
 var selected_units: Array = []
 var selected_settlement := -1
+var selected_cell = null  # the hex chosen for a turret, or null
+var menu_settler := -1  # the settler the build menu was opened on, or -1
 
 var _camera := Camera3D.new()
 var _focus := Vector2.ZERO  # the spot on the ground the camera looks at
@@ -31,6 +33,9 @@ var _shown_pos := {}  # unit id -> position, smoothed between updates
 var _unit_nodes := {}  # unit id -> {root, ring}
 var _settlement_nodes := {}  # settlement id -> {root, border}
 var _hover := MeshInstance3D.new()
+var _selected_outline := MeshInstance3D.new()
+var _build_menu := PopupMenu.new()  # the drop-down list of things to build
+var _turret_nodes := {}  # turret id -> {root, sprite}
 var _textures := {}
 
 
@@ -40,6 +45,7 @@ func _ready() -> void:
 	for type in Units.TYPES:
 		_textures[type] = load(Units.TYPES[type].SPRITE)
 	_textures["settlement"] = load(Settlement.SPRITE)
+	_textures["turret"] = load(Turret.SPRITE)
 	_textures["sun"] = load(DayNightSettings.DAY_ICON)
 	_textures["moon"] = load(DayNightSettings.NIGHT_ICON)
 
@@ -54,6 +60,7 @@ func _ready() -> void:
 
 	_hover.mesh = _outline_mesh([game.starts[0]], Color(1, 1, 1, 0.6), 0.04)
 	add_child(_hover)
+	add_child(_selected_outline)
 
 	var layer := CanvasLayer.new()
 	# Added first, so the health bars and menus are drawn over it and stay bright.
@@ -71,7 +78,17 @@ func _ready() -> void:
 	panel.add_child(_info)
 	layer.add_child(panel)
 	_build_top_bar(layer)
+	_build_build_menu(layer)
 	add_child(layer)
+
+
+## The drop-down of things to build. It is filled in each time it is opened.
+func _build_build_menu(layer: CanvasLayer) -> void:
+	_build_menu.add_theme_font_size_override("font_size", 18)
+	_build_menu.index_pressed.connect(_on_build_chosen)
+	# Deferred, so that a choice is handled before the menu forgets what it was for.
+	_build_menu.popup_hide.connect(_forget_build_choice, CONNECT_DEFERRED)
+	layer.add_child(_build_menu)
 
 
 ## A bar across the top of the screen with an icon and a number per resource.
@@ -241,6 +258,8 @@ func _process(delta: float) -> void:
 	if not game.settlements.has(selected_settlement):
 		selected_settlement = -1
 	_update_settlements()
+	_update_turrets()
+	_update_build_choice()
 	_update_units(delta)
 	var hovered := _cell_under(get_viewport().get_mouse_position())
 	_hover.visible = game.map.in_bounds(hovered)
@@ -249,6 +268,105 @@ func _process(delta: float) -> void:
 	_update_info()
 	_update_day_night(delta)
 	_overlay.queue_redraw()
+
+
+func _update_turrets() -> void:
+	for id in _turret_nodes.keys():
+		if not game.turrets.has(id):
+			_turret_nodes[id].root.queue_free()
+			_turret_nodes.erase(id)
+	for id in game.turrets:
+		var turret: Dictionary = game.turrets[id]
+		if not _turret_nodes.has(id):
+			var root := Node3D.new()
+			add_child(root)
+			# A patch of the owner's colour shows whose turret it is.
+			var disc := CylinderMesh.new()
+			disc.top_radius = 0.34
+			disc.bottom_radius = 0.34
+			disc.height = 0.02
+			var base := MeshInstance3D.new()
+			base.mesh = disc
+			base.material_override = _flat_material(game.players[turret.owner].color)
+			base.position = _to_3d(Hex.center(turret.cell), 0.02)
+			root.add_child(base)
+			var sprite := _add_sprite(root, "turret", Hex.center(turret.cell), Turret.SIZE)
+			_turret_nodes[id] = {"root": root, "sprite": sprite}
+		# Dark until it has finished being built.
+		_turret_nodes[id].sprite.modulate = Color(1, 1, 1) if turret.time_left <= 0.0 else Color(0.4, 0.4, 0.4)
+
+
+## Outlines the hex being built on and keeps the drop-down up to date.
+func _update_build_choice() -> void:
+	var me := game.my_index()
+	# The settler may have died, or the hex been built on, since the menu opened.
+	if (menu_settler >= 0 and not game.units.has(menu_settler)) \
+			or (selected_cell != null and not game.can_build_on(me, selected_cell)):
+		_build_menu.hide()
+		menu_settler = -1
+		selected_cell = null
+	_selected_outline.visible = menu_settler >= 0 or selected_cell != null
+	if not _selected_outline.visible:
+		return
+	var cell: Vector2i = selected_cell if selected_cell != null else Hex.cell_at(game.units[menu_settler].pos)
+	_selected_outline.mesh = _outline_mesh([cell], Color.WHITE, 0.08)
+	_update_build_menu()
+
+
+## Item 0 is the "Build" heading, item 1 is the thing to build.
+func _open_build_menu(mouse: Vector2) -> void:
+	_build_menu.clear()
+	_build_menu.add_separator("Build")
+	_build_menu.add_item("")
+	_update_build_menu()
+	_build_menu.reset_size()
+	# Open the list with its top left corner at the mouse.
+	_build_menu.popup(Rect2i(Vector2i(mouse), Vector2i.ZERO))
+
+
+## The choice can't be picked until it is allowed and you can pay for it.
+func _update_build_menu() -> void:
+	if menu_settler >= 0:
+		var allowed := game.can_found_settlement(Hex.cell_at(game.units[menu_settler].pos))
+		_build_menu.set_item_text(1, "Settlement" if allowed else "Settlement  (can't build here)")
+		_build_menu.set_item_disabled(1, not allowed)
+	elif selected_cell != null:
+		_build_menu.set_item_text(1, "Turret  (%s)" % _amount_text(Turret.COST))
+		_build_menu.set_item_disabled(1, not game.players[game.my_index()].can_afford(Turret.COST))
+
+
+func _on_build_chosen(index: int) -> void:
+	if index != 1:
+		return
+	if menu_settler >= 0:
+		game.request_found_settlement.rpc_id(1, menu_settler)
+	elif selected_cell != null:
+		game.request_build_turret.rpc_id(1, selected_cell)
+
+
+func _forget_build_choice() -> void:
+	if not _build_menu.visible:  # it may already have been opened again
+		menu_settler = -1
+		selected_cell = null
+
+
+## Right click: a build menu, if there is something to build there.
+func _right_click(mouse: Vector2) -> void:
+	var me := game.my_index()
+	menu_settler = -1
+	selected_cell = null
+	for id in game.units:
+		var unit: Dictionary = game.units[id]
+		var pos := _drawn_pos(id)
+		if unit.owner == me and unit.type == "settler" \
+				and _screen_of(pos).distance_to(mouse) < _screen_radius(pos):
+			menu_settler = id
+			_open_build_menu(mouse)
+			return
+	var cell := _cell_under(mouse)
+	if game.can_build_on(me, cell):
+		selected_cell = cell
+		_open_build_menu(mouse)
 
 
 ## Fades the world darker at night and back again in the morning.
@@ -286,7 +404,7 @@ func _update_settlements() -> void:
 		if not _settlement_nodes.has(id):
 			var root := Node3D.new()
 			add_child(root)
-			_add_sprite(root, "settlement", Hex.center(settlement.cell), 1.0)
+			_add_sprite(root, "settlement", Hex.center(settlement.cell), Settlement.SIZE)
 			var border := MeshInstance3D.new()
 			root.add_child(border)
 			_settlement_nodes[id] = {"root": root, "border": border, "selected": null}
@@ -338,7 +456,7 @@ func _make_unit_node(unit: Dictionary) -> Dictionary:
 	ring.material_override = _flat_material(Color.WHITE)
 	ring.position.y = 0.03
 	root.add_child(ring)
-	_add_sprite(root, unit.type, Vector2.ZERO, 0.75)
+	_add_sprite(root, unit.type, Vector2.ZERO, Units.TYPES[unit.type].SIZE)
 	return {"root": root, "ring": ring}
 
 
@@ -349,6 +467,8 @@ func _drawn_pos(id: int) -> Vector2:
 	for settlement in game.settlements.values():
 		if settlement.cell == cell:
 			return pos + Vector2(0, 0.35)
+	if game.turret_at(cell) >= 0:
+		return pos + Vector2(0, 0.35)
 	return pos
 
 
@@ -384,12 +504,15 @@ func _unhandled_input(event: InputEvent) -> void:
 			return
 		if event.button_index == MOUSE_BUTTON_LEFT:
 			if event.pressed:
-				_drag_start = mouse
+				# If the menu was open, this click only closes it. (The menu's choice is
+				# forgotten at the end of the frame, so it is still set here.)
+				if menu_settler < 0 and selected_cell == null:
+					_drag_start = mouse
 			elif _drag_start != null:
 				_select(Rect2(_drag_start, mouse - _drag_start).abs())
 				_drag_start = null
-		elif event.button_index == MOUSE_BUTTON_RIGHT and event.pressed and not selected_units.is_empty():
-			game.request_move.rpc_id(1, selected_units, _cell_under(mouse))
+		elif event.button_index == MOUSE_BUTTON_RIGHT and event.pressed:
+			_right_click(mouse)
 		elif event.button_index == MOUSE_BUTTON_WHEEL_UP and event.pressed:
 			_zoom = maxf(_zoom / 1.1, ZOOM_MIN)
 		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN and event.pressed:
@@ -398,20 +521,22 @@ func _unhandled_input(event: InputEvent) -> void:
 		# The scroll wheel is being held down as the mouse moves.
 		_drag_camera(event.position - event.relative, event.position)
 	elif event is InputEventKey and event.pressed and not event.echo:
-		if event.keycode == KEY_B:
-			for id in selected_units:
-				game.request_found_settlement.rpc_id(1, id)
+		if event.keycode == KEY_ESCAPE:
+			selected_units = []
+			selected_settlement = -1
 		elif event.keycode == KEY_1 and selected_settlement >= 0:
 			game.request_train.rpc_id(1, selected_settlement, "warrior")
 		elif event.keycode == KEY_2 and selected_settlement >= 0:
 			game.request_train.rpc_id(1, selected_settlement, "settler")
 
 
-## A click selects one thing; dragging a box selects all your units inside it.
+## Left button. Clicking your unit or settlement selects it. Clicking anywhere else
+## sends the selected units there. Dragging a box selects the units inside it.
 ## "box" is in screen pixels.
 func _select(box: Rect2) -> void:
 	var me := game.my_index()
 	var is_click := box.size.length() < 6.0
+	var previous := selected_units
 	selected_units = []
 	selected_settlement = -1
 	for id in game.units:
@@ -431,6 +556,10 @@ func _select(box: Rect2) -> void:
 			if settlement.owner == me and (_cell_under(box.position) == settlement.cell
 					or _screen_of(middle).distance_to(box.position) < _screen_radius(middle)):
 				selected_settlement = id
+		# Nothing of yours was clicked, so it's an order to move there.
+		if selected_settlement < 0 and not previous.is_empty():
+			selected_units = previous  # they stay selected
+			game.request_move.rpc_id(1, selected_units, _cell_under(box.position))
 
 
 func _update_info() -> void:
@@ -451,6 +580,10 @@ func _update_info() -> void:
 		if tile.owner != Tile.NO_OWNER:
 			owner_name = "you" if tile.owner == me else ("NPC" if game.players[tile.owner].is_npc() else "opponent")
 		lines.append("Hex gives %s    Owner: %s" % [_amount_text(tile.yields()), owner_name])
+		var turret_id := game.turret_at(hovered)
+		if turret_id >= 0:
+			var left: float = game.turrets[turret_id].time_left
+			lines.append("Turret" if left <= 0.0 else "Building turret... %d s" % ceili(left))
 	if selected_settlement >= 0:
 		var settlement: Dictionary = game.settlements[selected_settlement]
 		if settlement.training != "":
@@ -461,7 +594,7 @@ func _update_info() -> void:
 				var info: GDScript = Units.TYPES[type]
 				lines.append("[%d] Train %s (%s)" % [i + 1, type, _amount_text(info.COST)])
 	elif selected_units.any(func(id): return game.units[id].type == "settler"):
-		lines.append("[B] Build a settlement here")
+		lines.append("Right click the settler to build a settlement")
 	_info.text = "\n".join(lines)
 	_info_panel.visible = not lines.is_empty()
 

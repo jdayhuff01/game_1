@@ -1,6 +1,7 @@
 class_name Turret
 
-const SPRITE := "res://art/turret.png"
+const SPRITE := "res://art/buildables/turret/turret.png"
+const SIZE := 0.6  # how big it is drawn; 1 is the width of a hex
 const ATTACK_RANGE := 4.0  # hexes
 const HP := 50.0
 const COST := [20, 50, 50, 0]

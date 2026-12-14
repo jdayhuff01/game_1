@@ -14,6 +14,7 @@ var units := {}  # id -> {owner, type, pos, hp, path}
 var time_to_collect := ResourceTypes.COLLECT_INTERVAL  # seconds until the next payout
 var settlements := {}  # id -> {owner, cell, training, time_left}
 var clock := 0.0  # seconds since the match started
+var turrets := {}  # id -> {owner, cell, time_left}, where time_left 0 means finished
 
 var _next_id := 1
 var _snapshot_timer := 0.0
@@ -57,7 +58,26 @@ func can_found_settlement(cell: Vector2i) -> bool:
 	for settlement in settlements.values():
 		if Hex.distance(settlement.cell, cell) < Settlement.MIN_DISTANCE:
 			return false
-	return true
+	return turret_at(cell) < 0
+
+
+## The id of the turret standing on a hex, or -1 if there is none.
+func turret_at(cell: Vector2i) -> int:
+	for id in turrets:
+		if turrets[id].cell == cell:
+			return id
+	return -1
+
+
+## Whether a player could put a building on this hex: it has to be theirs and empty.
+## Says nothing about whether they can pay for it.
+func can_build_on(player: int, cell: Vector2i) -> bool:
+	if not map.in_bounds(cell) or not map.is_land(cell) or map.tile_at(cell).owner != player:
+		return false
+	for settlement in settlements.values():
+		if settlement.cell == cell:
+			return false
+	return turret_at(cell) < 0
 
 
 ## The match starts in daytime, then swaps every PHASE_LENGTH seconds.
@@ -155,6 +175,15 @@ func request_train(settlement_id: int, type: String) -> void:
 	settlement.time_left = info.TRAIN_TIME
 
 
+@rpc("any_peer", "call_local", "reliable")
+func request_build_turret(cell: Vector2i) -> void:
+	var player := _sender_index()
+	if player < 0 or not can_build_on(player, cell) or not players[player].can_afford(Turret.COST):
+		return
+	players[player].pay(Turret.COST)
+	turrets[_take_id()] = {"owner": player, "cell": cell, "time_left": Turret.TRAIN_TIME}
+
+
 func _sender_index() -> int:
 	return _index_of_peer(multiplayer.get_remote_sender_id())
 
@@ -168,6 +197,7 @@ func _physics_process(delta: float) -> void:
 	_move_units(delta)
 	_fight(delta)
 	_run_settlements(delta)
+	_run_turrets(delta)
 	_collect(delta)
 
 	_snapshot_timer += delta
@@ -212,6 +242,12 @@ func _run_settlements(delta: float) -> void:
 			settlement.training = ""
 
 
+## Counts down the turrets that are still being built.
+func _run_turrets(delta: float) -> void:
+	for turret in turrets.values():
+		turret.time_left = maxf(turret.time_left - delta, 0.0)
+
+
 ## Every 20 seconds, all owned tiles pay their owners at once.
 func _collect(delta: float) -> void:
 	time_to_collect -= delta
@@ -247,7 +283,7 @@ func _pack_state() -> PackedByteArray:
 	var owners := PackedByteArray()  # 0 = no owner, 1 = player 0, and so on
 	for tile in map.tiles:
 		owners.append(tile.owner + 1)
-	var state := [units, settlements, resources, owners, time_to_collect, clock]
+	var state := [units, settlements, resources, owners, time_to_collect, clock, turrets]
 	return var_to_bytes(state).compress(FileAccess.COMPRESSION_GZIP)
 
 
@@ -262,3 +298,4 @@ func receive_state(packed: PackedByteArray) -> void:
 		map.tiles[i].owner = state[3][i] - 1
 	time_to_collect = state[4]
 	clock = state[5]
+	turrets = state[6]
