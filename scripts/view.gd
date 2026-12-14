@@ -6,7 +6,6 @@ extends Node3D
 ## and turned to face the camera. A position (x, y) in the game is the point
 ## (x, 0, y) here.
 
-const DRAG_THRESHOLD := 6.0  # pixels the mouse must move to count as a drag
 const CAMERA_TILT := 50.0  # degrees looking down; 90 would be straight down
 const ZOOM_MIN := 6.0
 const ZOOM_MAX := 24.0
@@ -25,8 +24,6 @@ var _countdown := Label.new()
 var _resource_labels: Array[Label] = []  # the numbers in the top bar
 var _overlay := Control.new()  # flat drawing on top: health bars and drag box
 var _drag_start = null  # where the left mouse button went down, or null
-var _right_start = null  # where the right mouse button went down, or null
-var _panning := false  # true once a right button drag has started
 var _shown_pos := {}  # unit id -> position, smoothed between updates
 var _unit_nodes := {}  # unit id -> {root, ring}
 var _city_nodes := {}  # city id -> {root, border}
@@ -349,25 +346,15 @@ func _unhandled_input(event: InputEvent) -> void:
 			elif _drag_start != null:
 				_select(Rect2(_drag_start, mouse - _drag_start).abs())
 				_drag_start = null
-		elif event.button_index == MOUSE_BUTTON_RIGHT:
-			if event.pressed:
-				_right_start = mouse
-				_panning = false
-			else:
-				# Letting go without having dragged is a click: move the units.
-				if _right_start != null and not _panning and not selected_units.is_empty():
-					game.request_move.rpc_id(1, selected_units, _cell_under(mouse))
-				_right_start = null
+		elif event.button_index == MOUSE_BUTTON_RIGHT and event.pressed and not selected_units.is_empty():
+			game.request_move.rpc_id(1, selected_units, _cell_under(mouse))
 		elif event.button_index == MOUSE_BUTTON_WHEEL_UP and event.pressed:
 			_zoom = maxf(_zoom / 1.1, ZOOM_MIN)
 		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN and event.pressed:
 			_zoom = minf(_zoom * 1.1, ZOOM_MAX)
-	elif event is InputEventMouseMotion and _right_start != null:
-		if _panning:
-			_drag_camera(event.position - event.relative, event.position)
-		elif event.position.distance_to(_right_start) > DRAG_THRESHOLD:
-			_panning = true
-			_drag_camera(_right_start, event.position)
+	elif event is InputEventMouseMotion and event.button_mask & MOUSE_BUTTON_MASK_MIDDLE:
+		# The scroll wheel is being held down as the mouse moves.
+		_drag_camera(event.position - event.relative, event.position)
 	elif event is InputEventKey and event.pressed and not event.echo:
 		if event.keycode == KEY_B:
 			for id in selected_units:

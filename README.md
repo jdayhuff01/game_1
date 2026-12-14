@@ -15,7 +15,7 @@ Hex tiles on a 3D ground, with 2D pixel sprites standing on them.
 | Right click | Move selected units |
 | B | Settler builds a city |
 | 1 / 2 | Selected city trains a warrior / settler |
-| Hold right button and drag | Move the camera |
+| Hold the scroll wheel down and drag | Move the camera |
 | Mouse wheel | Zoom |
 
 ## Resources
