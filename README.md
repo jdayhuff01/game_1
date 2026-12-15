@@ -6,7 +6,7 @@ Hex tiles on a 3D ground, with 2D pixel sprites standing on them.
 ## Run it
 1. Open Godot, click **Import**, and pick `project.godot` in this folder.
 2. Press **F5** (or the play button, top right).
-3. Click **Play alone (practice)** to try it by yourself.
+3. Click **Play against the computer** to try it by yourself.
 
 ## Controls
 | Input | Action |
@@ -29,13 +29,26 @@ Hex tiles on a 3D ground, with 2D pixel sprites standing on them.
 ## Resources and citizens
 Building a settlement claims every unowned hex within `CLAIM_RADIUS` of it and brings 3 citizens.
 Each citizen picks a hex to work, at most 2 to a hex, favouring whatever you are shortest of. A hex
-makes only its terrain's resource: forest gives wood, mountain stone, plains cows (6 each per
-worker) and desert oil (2). Land with nobody working it gives nothing.
+makes only its terrain's resource: forest gives wood, mountain stone and plains cows (8 per worker),
+and desert oil (6). Land with nobody working it gives nothing. Players hold only gold, and you start
+with 150.
 
-Every 30 seconds the workers add what they made to your stores, then each citizen uses 1 oil,
-1 wood, 1 stone and 1 cow.
+**Tax** (0 to 60%, starting at 20%, slider at the bottom left) slows work down: each 1% of tax is 1%
+less output. Every 30 seconds citizens cover their needs (1 oil, 1 wood, 1 stone and 1 cow each,
+traded at market prices) from what they made. You get the tax share of anything beyond that, so
+pushing tax too high earns less, not more.
 
-The happiness bar (0 to 100, starting at 60) rises by 5 when every need is met and falls when any
+**Stores.** What is left fills stores of up to 5 payouts' worth of each need. They are used when
+production no longer covers needs, so a well stocked country can carry a high tax for a while.
+
+**Work buildings.** Once stores are full, citizens save up and put up mines, lumber camps, quarries
+and farms by themselves. A worker on one makes 12, so richer land can bear more tax.
+
+One market sets a price for each resource, shown top right. What is made less than it is wanted
+gets dearer. Prices start at 1, move a fifth of the way to their target each payout and stay
+between 0.25 and 4. Citizens work whichever hex earns the most. The numbers are in `scripts/constants/economy.gd`.
+
+The happiness bar (0 to 100, starting at 60) rises by 5 when every need is affordable and falls when any
 is short. Spare of one resource never makes up for lacking another, and the fall grows
 exponentially: going wholly without 1, 2, 3 or 4 resources costs 5, 15, 35 or 75.
 
@@ -51,6 +64,25 @@ The last citizen in a settlement always stays.
 Citizens can't be selected or hurt, and they vanish if their settlement is destroyed. Their numbers
 are in `scripts/constants/sprites/citizen.gd`.
 
+A warrior costs 30 gold. A settler costs 100, plus 25 for each settlement you have.
+
+## Trade, tariffs and migration
+A match has four countries. The computer runs any that a person doesn't: a merchant (low tax, open
+trade), a warlord (higher tax, more warriors, shuts out the leader) and a settler (expands). Their
+numbers are in `scripts/constants/cpu.gd`.
+
+Citizens use what they made, then buy what they lack. A rival sells at the market price plus your
+tariff, and the outside world always buys at 90% of the price and sells at 115%. Each rival has a
+tariff slider (0 to 50%) and an embargo box in the panel on the right. At 0% your citizens buy all
+they can from that rival, at 25% only half of what they lack, and at 50% nothing, so a middle
+tariff collects the most. You collect what your citizens pay. An embargo by either side stops trade
+both ways.
+
+The size of each patch of terrain is `BIOME_SIZE` in `scripts/constants/world_map.gd`.
+
+Citizens leaving a miserable country move to the happiest rival that has happiness of 60 or more and
+room for them.
+
 ## Zombies
 When night falls a group of zombies appears near each settlement, on land nobody owns, and
 more keep arriving until morning. They walk to the nearest settlement and attack it. At 0 HP the settlement and its land are lost.
@@ -58,13 +90,13 @@ Warriors attack zombies within range. All zombies die when day comes. Their numb
 in `scripts/constants/sprites/zombie.gd`.
 
 ## Turrets
-A turret costs 20 oil, 50 wood and 50 stone and takes 30 seconds to build, on a hex you own
+A turret costs 40 gold and takes 30 seconds to build, on a hex you own
 that has no settlement or turret. Once built it shoots the nearest zombie in range, one bullet
 a second. Turrets cannot be damaged yet. Its numbers are in
 `scripts/constants/buildables/defense/turret.gd`.
 
 ## Walls
-A wall costs 10 wood and 20 stone and takes 5 seconds to build. Press **Build walls**, pick as many
+A wall costs 5 gold and takes 5 seconds to build. Press **Build walls**, pick as many
 hex sides as you like, then press **Build**. At least one of the two hexes touching that side must be yours.
 Your own units walk through your walls; zombies and the other player's units can't. Zombies go
 around if they can, and break through if walls shut off every settlement. Its numbers are in

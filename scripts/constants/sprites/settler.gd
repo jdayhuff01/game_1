@@ -6,5 +6,4 @@ const ATTACK_RANGE := 0.0  # hexes
 const HP := 10.0
 const DAMAGE := 0.0
 const SPEED := 0.5
-const COST := [0, 50, 0, 50]
 const TRAIN_TIME := 12.0

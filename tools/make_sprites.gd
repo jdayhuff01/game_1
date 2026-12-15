@@ -13,6 +13,24 @@ const COLORS := {
 }
 
 const SPRITES := {
+	"buildables/farm": [
+		"................", "................", "................", ".......rr.......",
+		"......rrrr......", ".....rrrrrr.....", "....rrrrrrrr....", "....bccccccb....",
+		"....bccBBccb....", "....bccBBccb....", "................", ".y.y.y.y.y.y.y..",
+		".y.y.y.y.y.y.y..", "BBBBBBBBBBBBBBBB", ".y.y.y.y.y.y.y..", "BBBBBBBBBBBBBBBB",
+	],
+	"buildables/lumber_camp": [
+		"................", "................", "........ii......", ".......iii......",
+		"......ib........", ".....b..........", "....b...........", "................",
+		"....bbbbbbbb....", "...cbbbbbbbbc...", "....BBBBBBBB....", "..bbbbbbbbbbbb..",
+		".cbbbbbbbbbbbbc.", "..BBBBBBBBBBBB..", "................", "................",
+	],
+	"buildables/quarry": [
+		"................", "..bbbbbbbbbb....", "..b.......k.....", "..b.......k.....",
+		"..b......sss....", "..b......sss....", "..b.............", "..b.............",
+		"..b....sss......", "..b...sssSs.....", ".bbb..sSSSs.....", ".....sssssssss..",
+		"....sSSsssSSSs..", "....sSSSssSSSs..", "...ssssssssssss.", "................",
+	],
 	"terrain/water": [
 		"wwwwwwwwwwwwwwww", "wwwwwwwwwwwwwwww", "wwWWwwwwwwwwwwww", "wWwwWwwwwwwwwwww",
 		"wwwwwwwwwwwwwwww", "wwwwwwwwwwWWwwww", "wwwwwwwwwWwwWwww", "wwwwwwwwwwwwwwww",

@@ -10,7 +10,9 @@ const START_COUNT := 3  # citizens in a new settlement
 const PER_HEX := 2  # the most that can work one hex
 # What one worker makes each payout, by the hex's terrain (desert, forest,
 # mountain, plains). Each terrain makes only its own resource.
-const OUTPUT := [2, 6, 6, 6]
+# Desert is poor until someone builds a mine on it.
+const OUTPUT := [6.0, 8.0, 8.0, 8.0]
+const OUTPUT_BUILT := 12.0  # on a hex with its work building
 const JOB_REVIEW_CHANCE := 0.1  # each payout, the chance a citizen rethinks its job
 
 # Needs

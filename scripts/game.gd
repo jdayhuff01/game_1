@@ -25,7 +25,15 @@ var citizens := {}
 
 var walls := {}  # id -> {owner, a, b, hp, time_left}; it stands on the edge between hexes a and b
 
+## Gold per unit of each resource, in the same order as ResourceTypes.NAMES.
+var prices := PackedFloat32Array([Economy.BASE_PRICE, Economy.BASE_PRICE, Economy.BASE_PRICE, Economy.BASE_PRICE])
+
+var buildings := {}  # cell -> true: the hexes with a work building
+
+var cpus: Array[CpuPlayer] = []  # host only: the countries the computer runs
+
 var _next_id := 1
+var _cpu_timer := 0.0
 var _growth := {}  # settlement id -> the part of a citizen gained (+) or lost (-) so far
 var _snapshot_timer := 0.0
 var _was_night := false  # to notice the moment night falls
@@ -37,8 +45,9 @@ func setup(tile_values: Array, start_cells: Array, ids: Array) -> void:
 	map = WorldMap.new(tile_values)
 	starts = start_cells
 	for i in ids.size():
-		var color: Color = PlayerSettings.NPC_COLOR if ids[i] == 0 else PlayerSettings.COLORS[i]
-		players.append(Player.new(ids[i], color))
+		players.append(Player.new(ids[i], PlayerSettings.COLORS[i]))
+		if ids[i] == 0:
+			cpus.append(CpuPlayer.new(i, CpuSettings.PERSONALITIES[cpus.size() % CpuSettings.PERSONALITIES.size()]))
 	if multiplayer.is_server():
 		# Only players with a starting cell begin with units.
 		for i in starts.size():
@@ -139,20 +148,36 @@ func time_left_in_phase() -> float:
 	return DayNightSettings.PHASE_LENGTH - fmod(clock, DayNightSettings.PHASE_LENGTH)
 
 
-## What a player's workers make each payout.
-func production_of(player: int) -> PackedInt32Array:
-	var total := PackedInt32Array()
+## What a player's workers make each payout, after tax has slowed them down.
+func production_of(player: int) -> PackedFloat32Array:
+	var total := PackedFloat32Array()
 	total.resize(Citizen.OUTPUT.size())  # all zeros
 	for citizen in citizens.values():
 		if citizen.job == NO_JOB or not settlements.has(citizen.settlement) \
 				or settlements[citizen.settlement].owner != player:
 			continue
-		var amounts := map.tile_at(citizen.job).yields()
+		var amounts := yields_at(citizen.job)
 		for i in amounts.size():
 			total[i] += amounts[i]
+	var effort := 1.0 - players[player].tax
 	if players[player].happiness < Citizen.UNHAPPY:
-		for i in total.size():
-			total[i] = int(total[i] * Citizen.UNHAPPY_OUTPUT)
+		effort *= Citizen.UNHAPPY_OUTPUT
+	for i in total.size():
+		total[i] *= effort
+	return total
+
+
+## What one untaxed worker makes on a hex, counting any work building.
+func yields_at(cell: Vector2i) -> PackedFloat32Array:
+	return map.tile_at(cell).yields(buildings.has(cell))
+
+
+## What a player's citizens use up each payout.
+func needs_of(player: int) -> PackedFloat32Array:
+	var people := population_of(player)
+	var total := PackedFloat32Array()
+	for amount in Citizen.NEEDS:
+		total.append(people * amount)
 	return total
 
 
@@ -165,15 +190,111 @@ func population_of(player: int) -> int:
 	return count
 
 
-## What the next payout adds to a player's stores, after their citizens have
-## eaten. Negative means the stores are running down.
-func income_of(player: int) -> PackedInt32Array:
-	var total := production_of(player)
-	total.resize(ResourceTypes.NAMES.size())  # gold too, which nobody makes yet
-	var people := population_of(player)
-	for i in Citizen.NEEDS.size():
-		total[i] -= people * Citizen.NEEDS[i]
-	return total
+## What amounts of the four resources are worth at today's prices.
+func value_of(amounts: PackedFloat32Array) -> float:
+	var value := 0.0
+	for i in amounts.size():
+		value += amounts[i] * prices[i]
+	return value
+
+
+## Gold a player's tax and tariffs bring in at the next payout, as things stand.
+func gold_income(player: int, account: Dictionary) -> float:
+	return maxf(account.earned - account.cost, 0.0) * players[player].tax + account.duties
+
+
+func trades_between(a: int, b: int) -> bool:
+	return players[a].tariffs[b] != Economy.EMBARGO and players[b].tariffs[a] != Economy.EMBARGO
+
+
+## The share of what citizens lack that they will buy from a rival at a tariff.
+func rival_share(rate: float) -> float:
+	return clampf(1.0 - rate / Economy.TARIFF_MAX, 0.0, 1.0)
+
+
+## Works out who buys what from whom this payout, without changing anything.
+## Citizens use what they made first. Then they buy what they lack from rivals,
+## lowest tariff first, as far as rival_share() allows, and the rest from the
+## outside world. Returns one account per player: "earned" and "cost" are
+## in gold, "duties" is the tariffs in that cost, and "bought" and "sold" are the
+## amounts traded with rivals.
+func run_market() -> Array:
+	var accounts := []
+	var lacking := []
+	var spare := []
+	for player in players.size():
+		var made := production_of(player)
+		var needs := needs_of(player)
+		var own := PackedFloat32Array()
+		var short := PackedFloat32Array()
+		var extra := PackedFloat32Array()
+		for i in prices.size():
+			own.append(minf(made[i], needs[i]))
+			short.append(needs[i] - own[i])
+			extra.append(made[i] - own[i])
+		lacking.append(short)
+		spare.append(extra)
+		accounts.append({"earned": value_of(own), "cost": value_of(own), "duties": 0.0,
+				"bought": PackedFloat32Array([0, 0, 0, 0]), "sold": PackedFloat32Array([0, 0, 0, 0])})
+
+	var shortage := lacking.duplicate(true)  # as it was before any trade
+	# The tariffs low enough for anyone to buy at, cheapest first.
+	var rates := []
+	for player in players:
+		for rate in player.tariffs:
+			if rate != Economy.EMBARGO and rival_share(rate) > 0.0 and not rates.has(rate):
+				rates.append(rate)
+	rates.sort()
+	for i in prices.size():
+		for rate in rates:
+			# Each buyer asks its sellers in proportion to what they have to spare...
+			var orders := []  # [buyer, seller, amount]
+			var asked := {}  # seller -> total asked of it
+			for buyer in players.size():
+				var sellers := range(players.size()).filter(func(seller):
+					return seller != buyer and spare[seller][i] > 0.0 and trades_between(buyer, seller) \
+							and players[buyer].tariffs[seller] == rate)
+				var on_offer := 0.0
+				for seller in sellers:
+					on_offer += spare[seller][i]
+				# No more than this tariff leaves them willing to take, counting
+				# what they already bought more cheaply.
+				var willing: float = shortage[buyer][i] * rival_share(rate) - accounts[buyer].bought[i]
+				var wanted := minf(minf(willing, lacking[buyer][i]), on_offer)
+				if wanted <= 0.0:
+					continue
+				for seller in sellers:
+					var amount: float = wanted * spare[seller][i] / on_offer
+					orders.append([buyer, seller, amount])
+					asked[seller] = asked.get(seller, 0.0) + amount
+			# ...and a seller asked for more than it has shares it out.
+			var shares := {}
+			for seller in asked:
+				shares[seller] = minf(spare[seller][i] / asked[seller], 1.0)
+			for order in orders:
+				var buyer: int = order[0]
+				var seller: int = order[1]
+				var amount: float = order[2] * shares[seller]
+				lacking[buyer][i] -= amount
+				spare[seller][i] -= amount
+				accounts[buyer].bought[i] += amount
+				accounts[seller].sold[i] += amount
+				accounts[buyer].cost += amount * prices[i] * (1.0 + rate)
+				accounts[buyer].duties += amount * prices[i] * rate
+				accounts[seller].earned += amount * prices[i]
+		# Whatever is left over is traded with the outside world.
+		for player in players.size():
+			accounts[player].cost += lacking[player][i] * prices[i] * Economy.WORLD_SELL
+			accounts[player].earned += spare[player][i] * prices[i] * Economy.WORLD_BUY
+	return accounts
+
+
+## Gold to train a unit. Settlers cost more the more settlements you have.
+func train_cost(player: int, type: String) -> int:
+	if type != "settler":
+		return Units.TYPES[type].COST
+	var owned := settlements.values().filter(func(settlement): return settlement.owner == player).size()
+	return Settlement.COST + Settlement.COST_STEP * owned
 
 
 func citizens_of(settlement_id: int) -> Array:
@@ -212,7 +333,10 @@ func _claim(player: int, cells: Array[Vector2i]) -> void:
 
 @rpc("any_peer", "call_local", "reliable")
 func request_move(unit_ids: Array, target: Vector2i) -> void:
-	var player := _sender_index()
+	_order_move(_sender_index(), unit_ids, target)
+
+
+func _order_move(player: int, unit_ids: Array, target: Vector2i) -> void:
 	if player < 0 or not map.is_land(target):
 		return
 	# A group gathers around the clicked hex, so they don't stack.
@@ -246,7 +370,10 @@ func _walking_from(pos: Vector2) -> Vector2i:
 
 @rpc("any_peer", "call_local", "reliable")
 func request_found_settlement(unit_id: int) -> void:
-	var player := _sender_index()
+	_found(_sender_index(), unit_id)
+
+
+func _found(player: int, unit_id: int) -> void:
 	if not units.has(unit_id):
 		return
 	var unit: Dictionary = units[unit_id]
@@ -264,26 +391,34 @@ func request_found_settlement(unit_id: int) -> void:
 
 @rpc("any_peer", "call_local", "reliable")
 func request_train(settlement_id: int, type: String) -> void:
-	var player := _sender_index()
+	_train(_sender_index(), settlement_id, type)
+
+
+func _train(player: int, settlement_id: int, type: String) -> void:
 	if not settlements.has(settlement_id) or not Units.TYPES.has(type):
 		return
 	var settlement: Dictionary = settlements[settlement_id]
 	var info: GDScript = Units.TYPES[type]
 	if settlement.owner != player or settlement.training != "":
 		return
-	if not players[player].can_afford(info.COST):
+	var cost := train_cost(player, type)
+	if not players[player].can_afford(cost):
 		return
-	players[player].pay(info.COST)
+	players[player].pay(cost)
 	settlement.training = type
 	settlement.time_left = info.TRAIN_TIME
 
 
 @rpc("any_peer", "call_local", "reliable")
 func request_build_turret(cell: Vector2i) -> void:
-	var player := _sender_index()
+	_build_turret(_sender_index(), cell)
+
+
+func _build_turret(player: int, cell: Vector2i) -> void:
 	if player < 0 or not can_build_on(player, cell) or not players[player].can_afford(Turret.COST):
 		return
 	players[player].pay(Turret.COST)
+	buildings.erase(cell)  # a turret takes the place of any work building
 	turrets[_take_id()] = {"owner": player, "cell": cell, "time_left": Turret.TRAIN_TIME, "reload": 0.0}
 
 
@@ -296,8 +431,25 @@ func request_build_wall(a: Vector2i, b: Vector2i) -> void:
 	walls[_take_id()] = {"owner": player, "a": a, "b": b, "hp": float(Walls.HP), "time_left": Walls.BUILD_TIME}
 
 
+@rpc("any_peer", "call_local", "reliable")
+func request_set_tax(rate: float) -> void:
+	var player := _sender_index()
+	if player >= 0:
+		players[player].tax = clampf(rate, 0.0, Economy.TAX_MAX)
+
+
+@rpc("any_peer", "call_local", "reliable")
+func request_set_tariff(rival: int, rate: float) -> void:
+	var player := _sender_index()
+	if player < 0 or rival == player or rival < 0 or rival >= players.size():
+		return
+	players[player].tariffs[rival] = Economy.EMBARGO if rate == Economy.EMBARGO \
+			else clampf(rate, 0.0, Economy.TARIFF_MAX)
+
+
 func _sender_index() -> int:
-	return _index_of_peer(multiplayer.get_remote_sender_id())
+	var peer := multiplayer.get_remote_sender_id()
+	return -1 if peer == 0 else _index_of_peer(peer)  # 0 would match a computer player
 
 
 # --- Simulation (host only) --------------------------------------------------
@@ -315,12 +467,22 @@ func _physics_process(delta: float) -> void:
 	_fight(delta)
 	_run_settlements(delta)
 	_run_turrets(delta)
+	_run_cpus(delta)
 	_collect(delta)
 
 	_snapshot_timer += delta
 	if _snapshot_timer >= SNAPSHOT_INTERVAL and multiplayer.get_peers().size() > 0:
 		_snapshot_timer = 0.0
 		receive_state.rpc(_pack_state())
+
+
+func _run_cpus(delta: float) -> void:
+	_cpu_timer -= delta
+	if _cpu_timer > 0.0:
+		return
+	_cpu_timer = CpuSettings.THINK_INTERVAL
+	for cpu in cpus:
+		cpu.think(self)
 
 
 func _move_units(delta: float) -> void:
@@ -388,8 +550,8 @@ func _fight(delta: float) -> void:
 
 
 # --- Citizens (host only) ----------------------------------------------------
-# Each one works a hex and uses up resources. Until there is a market, what they
-# make and eat goes through their owner's stores.
+# Each one works a hex. At each payout they cover their needs from what they
+# made, their player taxes the rest, and what's left goes into stores, then savings.
 
 func _spawn_citizen(settlement_id: int) -> void:
 	# Just in front of the settlement, so it isn't hidden behind the picture.
@@ -399,56 +561,63 @@ func _spawn_citizen(settlement_id: int) -> void:
 	_choose_job(citizen)
 
 
-## Takes the free hex that helps most with whatever its owner is shortest of.
-## A hex that stays no better than the current job doesn't tempt it away.
+## Takes the free hex whose work sells for the most. A hex that pays no better
+## than the current job doesn't tempt it away.
 func _choose_job(citizen: Dictionary) -> void:
-	var owner: int = settlements[citizen.settlement].owner
 	var current: Vector2i = citizen.job
-	citizen.job = NO_JOB  # so its own work isn't counted
-	# What the stores will hold once everyone else has done their work.
-	var expected := production_of(owner)
-	for i in expected.size():
-		expected[i] += players[owner].resources[i]
+	citizen.job = NO_JOB  # so it doesn't take up its own place
 	var best := NO_JOB
-	var best_score := 0.0
+	var best_value := 0.0
 	var cells := work_cells(citizen.settlement)
 	if cells.has(current):
 		cells.push_front(current)  # first, so it wins a tie
 	for cell in cells:
 		if workers_on(cell) >= Citizen.PER_HEX:
 			continue
-		var amounts := map.tile_at(cell).yields()
-		var score := 0.0
-		for i in amounts.size():
-			score += float(amounts[i]) / (expected[i] + 1)
-		if score > best_score:
+		var value := value_of(yields_at(cell))
+		if value > best_value:
 			best = cell
-			best_score = score
+			best_value = value
 	citizen.job = best
 
 
-## How happiness changes at a payout, given what's in the stores before eating.
-func happiness_change(stores: PackedInt32Array, people: int) -> float:
-	var missing := 0.0  # 1.0 for each resource there is none of at all
-	for i in Citizen.NEEDS.size():
-		var needed: int = people * Citizen.NEEDS[i]
-		if stores[i] < needed:
-			missing += 1.0 - float(stores[i]) / needed
-	if missing == 0.0:
+## How happiness changes at a payout. "needs_met" is the share of their needs
+## citizens could cover, from 0 to 1.
+func happiness_change(needs_met: float) -> float:
+	# 1.0 for each resource's worth of needs they went without.
+	var missing := (1.0 - needs_met) * Citizen.NEEDS.size()
+	if missing <= 0.001:
 		return Citizen.HAPPINESS_GAIN
 	return -Citizen.HAPPINESS_LOSS * (pow(Citizen.LOSS_BASE, missing) - 1.0)
 
 
-## Run at each payout, after the workers' output has been added: everyone eats,
+## Scarce things get dearer: each price drifts towards what the amount made and
+## the amount wanted say it should be.
+func _update_prices() -> void:
+	var people := 0
+	var made := PackedFloat32Array()
+	made.resize(prices.size())
+	for player in players.size():
+		people += population_of(player)
+		var amounts := production_of(player)
+		for i in made.size():
+			made[i] += amounts[i]
+	for i in prices.size():
+		var demand: float = people * Citizen.NEEDS[i] + Economy.WORLD_TRADE
+		var target := Economy.BASE_PRICE * pow(demand / (made[i] + Economy.WORLD_TRADE), Economy.PRICE_POWER)
+		target = clampf(target, Economy.PRICE_MIN, Economy.PRICE_MAX)
+		prices[i] = lerpf(prices[i], target, Economy.PRICE_SPEED)
+
+
+## Run at each payout: citizens cover their needs, pay tax and store or save the rest,
 ## happiness moves, settlements grow or shrink, then some citizens rethink their jobs.
-func _feed_citizens(player: int) -> void:
+func _feed_citizens(player: int, account: Dictionary) -> void:
 	var people := population_of(player)
 	if people == 0:
 		return
 	var owner := players[player]
-	owner.happiness = clampf(owner.happiness + happiness_change(owner.resources, people), 0.0, 100.0)
-	for i in Citizen.NEEDS.size():
-		owner.resources[i] = maxi(owner.resources[i] - people * Citizen.NEEDS[i], 0)
+	_settle_accounts(player, account)
+	owner.happiness = clampf(owner.happiness + happiness_change(owner.needs_met), 0.0, 100.0)
 
 	var rate := 0.0
 	if owner.happiness >= Citizen.CONTENT:
@@ -472,12 +641,101 @@ func _feed_citizens(player: int) -> void:
 				if leaving <= 0:
 					break
 				if citizens[citizen_id].settlement == id:
-					citizens.erase(citizen_id)
+					_emigrate(citizen_id, player)
 					leaving -= 1
 
 	for citizen in citizens.values():
 		if settlements[citizen.settlement].owner == player \
 				and (citizen.job == NO_JOB or randf() < Citizen.JOB_REVIEW_CHANCE):
+			_choose_job(citizen)
+
+
+## A citizen leaving a miserable country moves to the happiest rival that is
+## doing well and has room. If there is none, they are simply gone.
+func _emigrate(citizen_id: int, from: int) -> void:
+	var haven := -1
+	var best := Citizen.CONTENT - 0.001
+	for id in settlements:
+		var owner: int = settlements[id].owner
+		if owner != from and players[owner].happiness > best and citizens_of(id).size() < capacity_of(id):
+			haven = id
+			best = players[owner].happiness
+	if haven < 0:
+		citizens.erase(citizen_id)
+		return
+	var citizen: Dictionary = citizens[citizen_id]
+	citizen.settlement = haven
+	citizen.pos = Hex.center(settlements[haven].cell) + Vector2(0, Citizen.ROAM)
+	citizen.goal = citizen.pos
+	citizen.job = NO_JOB
+	_choose_job(citizen)
+
+
+## Pays for a player's needs and tax out of what their citizens earned. Anything
+## over fills their stores, then their savings; anything missing comes out of the
+## stores.
+func _settle_accounts(player: int, account: Dictionary) -> void:
+	var owner := players[player]
+	var needs := needs_of(player)
+	var cost: float = account.cost
+	var earned: float = account.earned
+	var stored := value_of(owner.reserves)
+	if earned >= cost:
+		owner.needs_met = 1.0
+		owner.gold += gold_income(player, account)
+		var left := (earned - cost) * (1.0 - owner.tax)
+		var gaps := PackedFloat32Array()
+		for i in needs.size():
+			gaps.append(maxf(needs[i] * Economy.RESERVE_PAYOUTS - owner.reserves[i], 0.0))
+		var gap_value := value_of(gaps)
+		var filled := minf(left / gap_value, 1.0) if gap_value > 0.0 else 0.0
+		for i in gaps.size():
+			owner.reserves[i] += gaps[i] * filled
+		owner.savings += left - gap_value * filled
+	else:
+		var drawn := minf(cost - earned, stored)
+		if stored > 0.0:
+			for i in owner.reserves.size():
+				owner.reserves[i] *= 1.0 - drawn / stored
+		owner.needs_met = (earned + drawn) / cost
+		owner.gold += account.duties * owner.needs_met  # only on what was paid for
+	# A smaller population can't keep as much.
+	for i in needs.size():
+		owner.reserves[i] = minf(owner.reserves[i], needs[i] * Economy.RESERVE_PAYOUTS)
+
+
+## Citizens put up at most one work building each payout, on the hex where it
+## would earn most, if their settlement doesn't already have room in buildings
+## for everyone.
+func _build_for_citizens(player: int) -> void:
+	if players[player].savings < WorkBuildings.COST:
+		return
+	var best := NO_JOB
+	var best_value := 0.0
+	var home := -1
+	for id in settlements:
+		if settlements[id].owner != player:
+			continue
+		var cells := work_cells(id)
+		if cells.filter(func(cell): return buildings.has(cell)).size() * Citizen.PER_HEX >= citizens_of(id).size():
+			continue
+		for cell in cells:
+			if buildings.has(cell) or cell == settlements[id].cell or turret_at(cell) >= 0:
+				continue
+			var value := value_of(map.tile_at(cell).yields(true))
+			if value > best_value:
+				best = cell
+				best_value = value
+				home = id
+	if best == NO_JOB:
+		return
+	players[player].savings -= WorkBuildings.COST
+	buildings[best] = true
+	# Those without a building to work in move over.
+	for citizen in citizens_of(home):
+		if workers_on(best) >= Citizen.PER_HEX:
+			break
+		if not buildings.has(citizen.job):
 			_choose_job(citizen)
 
 
@@ -677,17 +935,17 @@ func _run_bullets(delta: float) -> void:
 			bullet.pos = bullet.pos.move_toward(zombie.pos, step)
 
 
-## Every COLLECT_INTERVAL seconds: workers hand in what they made, then eat.
+## Every COLLECT_INTERVAL seconds: prices move, then everyone trades at them.
 func _collect(delta: float) -> void:
 	time_to_collect -= delta
 	if time_to_collect > 0.0:
 		return
 	time_to_collect += ResourceTypes.COLLECT_INTERVAL
+	_update_prices()
+	var accounts := run_market()
 	for i in players.size():
-		var amounts := production_of(i)
-		for r in amounts.size():
-			players[i].resources[r] += amounts[r]
-		_feed_citizens(i)
+		_feed_citizens(i, accounts[i])
+		_build_for_citizens(i)
 
 
 func _spawn_unit(player: int, type: String, cell: Vector2i) -> void:
@@ -709,7 +967,8 @@ func _take_id() -> int:
 
 ## Squashes the state small enough to fit in one network packet.
 func _pack_state() -> PackedByteArray:
-	var resources := players.map(func(player): return player.resources)
+	var accounts := players.map(func(player):
+		return [player.gold, player.tax, player.needs_met, player.happiness, player.reserves, player.tariffs])
 	var owners := PackedByteArray()  # 0 = no owner, 1 = player 0, and so on
 	for tile in map.tiles:
 		owners.append(tile.owner + 1)
@@ -727,8 +986,8 @@ func _pack_state() -> PackedByteArray:
 		var citizen: Dictionary = citizens[id]
 		packed_citizens.append_array([id, citizen.pos.x, citizen.pos.y,
 				citizen.settlement, citizen.job.x, citizen.job.y])
-	var state := [units, settlements, resources, owners, time_to_collect, clock, turrets, packed_zombies, packed_bullets, packed_citizens, walls,
-			players.map(func(player): return player.happiness)]
+	var state := [units, settlements, accounts, owners, time_to_collect, clock, turrets, packed_zombies, packed_bullets, packed_citizens, walls,
+			prices, buildings.keys()]
 	return var_to_bytes(state).compress(FileAccess.COMPRESSION_GZIP)
 
 
@@ -738,8 +997,17 @@ func receive_state(packed: PackedByteArray) -> void:
 	units = state[0]
 	settlements = state[1]
 	for i in players.size():
-		players[i].resources = state[2][i]
-		players[i].happiness = state[11][i]
+		players[i].gold = state[2][i][0]
+		players[i].tax = state[2][i][1]
+		players[i].needs_met = state[2][i][2]
+		players[i].happiness = state[2][i][3]
+	for i in players.size():
+		players[i].reserves = state[2][i][4]
+		players[i].tariffs = state[2][i][5]
+	prices = state[11]
+	buildings = {}
+	for cell in state[12]:
+		buildings[cell] = true
 	for i in map.tiles.size():
 		map.tiles[i].owner = state[3][i] - 1
 	time_to_collect = state[4]

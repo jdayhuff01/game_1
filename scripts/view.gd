@@ -29,7 +29,14 @@ var _happiness_fill := StyleBoxFlat.new()
 var _phase_icon := TextureRect.new()  # sun or moon
 var _phase_timer := Label.new()
 var _night := ColorRect.new()  # see-through dark sheet over the world
-var _resource_labels: Array[Label] = []  # the numbers in the top bar
+var _gold_label := Label.new()
+var _market_cells: Array = []  # for each resource, its [price, made, needed, stored, trade] labels
+var _rival_cells := {}  # player -> {name, citizens, happiness, tax, theirs, slider, embargo}
+var _account := {}  # what the next payout looks like for this player
+var _old_prices := PackedFloat32Array()  # as they were before the last change
+var _seen_prices := PackedFloat32Array()
+var _tax_label := Label.new()
+var _tax_slider := HSlider.new()
 var _overlay := Control.new()  # flat drawing on top: health bars and drag box
 var _drag_start = null  # where the left mouse button went down, or null
 var _shown_pos := {}  # unit id -> position, smoothed between updates
@@ -44,6 +51,7 @@ var _bullet_nodes := {}  # bullet id -> Sprite3D
 var _citizen_nodes := {}  # citizen id -> Sprite3D
 var _textures := {}
 var _wall_nodes := {}  # wall id -> {root, material}
+var _building_nodes := {}  # cell -> Sprite3D
 var _wall_preview := MeshInstance3D.new()  # the side of a hex the mouse would pick
 var _build_mode := false  # picking sides to put walls on
 var _planned: Array = []  # the picked sides, each [a, b]: the hexes either side
@@ -60,6 +68,8 @@ func _ready() -> void:
 	for type in Units.TYPES:
 		_textures[type] = load(Units.TYPES[type].SPRITE)
 	_textures["settlement"] = load(Settlement.SPRITE)
+	for sprite_name in WorkBuildings.SPRITES:
+		_textures[sprite_name] = load("res://art/buildables/%s.png" % sprite_name)
 	_textures["turret"] = load(Turret.SPRITE)
 	_textures["wall"] = load(Walls.SPRITE)
 	_textures["zombie"] = load(Zombie.SPRITE)
@@ -102,6 +112,7 @@ func _ready() -> void:
 	panel.add_child(_info)
 	layer.add_child(panel)
 	_build_top_bar(layer)
+	_build_market(layer)
 	_build_bottom_bar(layer)
 	_build_build_menu(layer)
 	add_child(layer)
@@ -136,22 +147,9 @@ func _build_top_bar(layer: CanvasLayer) -> void:
 	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	bar.add_child(row)
 
-	for icon_name in ResourceTypes.ICONS:
-		var item := HBoxContainer.new()
-		item.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		row.add_child(item)
-		var icon := TextureRect.new()
-		icon.texture = load("res://art/resources/%s.png" % icon_name)
-		icon.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-		icon.custom_minimum_size = Vector2(32, 32)  # 16x16 picture at double size
-		icon.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-		icon.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
-		icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		item.add_child(icon)
-		var number := Label.new()
-		number.add_theme_font_size_override("font_size", 20)
-		item.add_child(number)
-		_resource_labels.append(number)
+	_add_icon(row, "gold")
+	_gold_label.add_theme_font_size_override("font_size", 20)
+	row.add_child(_gold_label)
 
 	_happiness_bar.custom_minimum_size = Vector2(160, 24)
 	_happiness_bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
@@ -189,6 +187,155 @@ func _build_top_bar(layer: CanvasLayer) -> void:
 	clock.add_child(_phase_timer)
 
 
+func _add_icon(parent: Node, icon_name: String) -> void:
+	var icon := TextureRect.new()
+	icon.texture = load("res://art/resources/%s.png" % icon_name)
+	icon.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	icon.custom_minimum_size = Vector2(32, 32)  # 16x16 picture at double size
+	icon.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	icon.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	parent.add_child(icon)
+
+
+## A table in the top right: what each resource sells for, and how much of it
+## your citizens make and need.
+func _build_market(layer: CanvasLayer) -> void:
+	var panel := PanelContainer.new()
+	panel.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
+	var column := VBoxContainer.new()
+	column.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	panel.grow_horizontal = Control.GROW_DIRECTION_BEGIN  # leftwards from the edge
+	panel.offset_top = TOP_BAR_HEIGHT + 8
+	panel.offset_right = -8
+	panel.offset_left = -8
+	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	layer.add_child(panel)
+	var table := GridContainer.new()
+	table.columns = 6
+	table.add_theme_constant_override("h_separation", 16)
+	table.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	panel.add_child(column)
+	column.add_child(table)
+	for heading in ["", "Price", "You make", "You need", "Stored", "Rivals"]:
+		var label := Label.new()
+		label.text = heading
+		table.add_child(label)
+	for icon_name in ResourceTypes.ICONS:
+		# A light square behind the picture, so dark ones such as oil still show.
+		var slot := PanelContainer.new()
+		slot.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var light := StyleBoxFlat.new()
+		light.bg_color = Color("c9bfa6")
+		light.set_corner_radius_all(4)
+		light.set_content_margin_all(2)
+		slot.add_theme_stylebox_override("panel", light)
+		table.add_child(slot)
+		_add_icon(slot, icon_name)
+		var row := []
+		for i in 5:
+			var label := Label.new()
+			label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+			table.add_child(label)
+			row.append(label)
+		_market_cells.append(row)
+	_build_rivals(column)
+
+
+## Under the prices: how each rival is doing, and what you charge on their goods.
+func _build_rivals(column: VBoxContainer) -> void:
+	var table := GridContainer.new()
+	table.columns = 6
+	table.add_theme_constant_override("h_separation", 12)
+	table.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	column.add_child(HSeparator.new())
+	column.add_child(table)
+	for heading in ["Rival", "Citizens", "Happy", "Tax", "On you", "Your tariff"]:
+		var label := Label.new()
+		label.text = heading
+		table.add_child(label)
+	for other in game.players.size():
+		if other == game.my_index():
+			continue
+		var cells := {}
+		for key in ["name", "citizens", "happiness", "tax", "theirs"]:
+			var label := Label.new()
+			label.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT if key == "name" else HORIZONTAL_ALIGNMENT_RIGHT
+			table.add_child(label)
+			cells[key] = label
+		cells.name.text = PlayerSettings.NAMES[other]
+		cells.name.add_theme_color_override("font_color", game.players[other].color.lightened(0.3))
+		var mine := HBoxContainer.new()
+		var slider := HSlider.new()
+		slider.max_value = Economy.TARIFF_MAX
+		slider.step = Economy.TARIFF_STEP
+		slider.value = maxf(game.players[game.my_index()].tariffs[other], 0.0)
+		slider.custom_minimum_size.x = 100
+		slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		slider.focus_mode = Control.FOCUS_NONE
+		mine.add_child(slider)
+		var percent := Label.new()
+		percent.custom_minimum_size.x = 40
+		percent.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		percent.text = _tariff_text(slider.value)
+		mine.add_child(percent)
+		var embargo := CheckBox.new()
+		embargo.text = "Embargo"
+		embargo.focus_mode = Control.FOCUS_NONE
+		mine.add_child(embargo)
+		slider.value_changed.connect(func(rate):
+			percent.text = _tariff_text(rate)
+			game.request_set_tariff.rpc_id(1, other, rate))
+		# Unticking goes back to whatever the slider was left at.
+		embargo.toggled.connect(func(on):
+			slider.editable = not on
+			game.request_set_tariff.rpc_id(1, other, Economy.EMBARGO if on else slider.value))
+		table.add_child(mine)
+		cells.slider = slider
+		cells.embargo = embargo
+		_rival_cells[other] = cells
+
+
+func _tariff_text(rate: float) -> String:
+	return "Embargo" if rate == Economy.EMBARGO else "%d%%" % roundi(rate * 100)
+
+
+func _update_rivals() -> void:
+	var me := game.my_index()
+	for other in _rival_cells:
+		var rival := game.players[other]
+		var cells: Dictionary = _rival_cells[other]
+		cells.citizens.text = str(game.population_of(other))
+		cells.happiness.text = str(roundi(rival.happiness))
+		cells.tax.text = "%d%%" % roundi(rival.tax * 100)
+		cells.theirs.text = _tariff_text(rival.tariffs[me])
+
+
+func _update_market() -> void:
+	var me := game.my_index()
+	if _seen_prices.is_empty():
+		_seen_prices = game.prices.duplicate()
+		_old_prices = game.prices.duplicate()
+	elif _seen_prices != game.prices:
+		_old_prices = _seen_prices
+		_seen_prices = game.prices.duplicate()
+	var made := game.production_of(me)
+	var people := game.population_of(me)
+	for i in _market_cells.size():
+		var arrow := ""
+		if game.prices[i] > _old_prices[i] + 0.005:
+			arrow = " ▲"
+		elif game.prices[i] < _old_prices[i] - 0.005:
+			arrow = " ▼"
+		_market_cells[i][0].text = "%.2f%s" % [game.prices[i], arrow]
+		_market_cells[i][1].text = str(roundi(made[i]))
+		_market_cells[i][2].text = str(people * Citizen.NEEDS[i])
+		_market_cells[i][3].text = str(floori(game.players[me].reserves[i]))
+		# Plus is what rivals are buying from you, minus what you buy from them.
+		var trade := roundi(_account.sold[i] - _account.bought[i])
+		_market_cells[i][4].text = "%+d" % trade if trade != 0 else "0"
+
+
 ## The bar along the bottom, with the button for build mode in its right corner.
 func _build_bottom_bar(layer: CanvasLayer) -> void:
 	var bar := PanelContainer.new()
@@ -211,6 +358,18 @@ func _build_bottom_bar(layer: CanvasLayer) -> void:
 	row.add_theme_constant_override("separation", 12)
 	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	bar.add_child(row)
+
+	_tax_label.add_theme_font_size_override("font_size", 18)
+	_tax_label.custom_minimum_size.x = 210
+	row.add_child(_tax_label)
+	_tax_slider.max_value = Economy.TAX_MAX
+	_tax_slider.step = Economy.TAX_STEP
+	_tax_slider.value = game.players[game.my_index()].tax
+	_tax_slider.custom_minimum_size.x = 180
+	_tax_slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_tax_slider.focus_mode = Control.FOCUS_NONE
+	_tax_slider.value_changed.connect(func(rate): game.request_set_tax.rpc_id(1, rate))
+	row.add_child(_tax_slider)
 
 	_build_hint.add_theme_font_size_override("font_size", 18)
 	_build_hint.size_flags_horizontal = Control.SIZE_EXPAND_FILL  # pushes the buttons right
@@ -278,8 +437,8 @@ func _redraw_planned() -> void:
 		_place_on_edge(block, side[0], side[1], Walls.HEIGHT / 2.0)
 
 
-func _plan_cost() -> Array:
-	return Walls.COST.map(func(amount): return amount * _planned.size())
+func _plan_cost() -> int:
+	return Walls.COST * _planned.size()
 
 
 func _confirm_walls() -> void:
@@ -311,10 +470,10 @@ func _update_build_mode() -> void:
 			_place_on_edge(_wall_preview, side[0], side[1], Walls.HEIGHT / 2.0)
 	var affordable := game.players[me].can_afford(_plan_cost())
 	if _planned.is_empty():
-		_build_hint.text = "Click or drag along hex sides to plan walls (%s each)" % _amount_text(Walls.COST)
+		_build_hint.text = "Click or drag along hex sides to plan walls (%d gold each)" % Walls.COST
 	else:
-		_build_hint.text = "%d walls: %s%s" % [_planned.size(), _amount_text(_plan_cost()),
-				"" if affordable else "  (not enough resources)"]
+		_build_hint.text = "%d walls: %d gold%s" % [_planned.size(), _plan_cost(),
+				"" if affordable else "  (not enough gold)"]
 	_confirm_button.text = "Build (%d)" % _planned.size()
 	_confirm_button.disabled = _planned.is_empty() or not affordable
 
@@ -432,6 +591,7 @@ func _process(delta: float) -> void:
 		selected_settlement = -1
 	_update_settlements()
 	_update_turrets()
+	_update_buildings()
 	_update_walls()
 	_update_zombies(delta)
 	_update_citizens(delta)
@@ -446,6 +606,18 @@ func _process(delta: float) -> void:
 	_update_info()
 	_update_day_night(delta)
 	_overlay.queue_redraw()
+
+
+func _update_buildings() -> void:
+	for cell in _building_nodes.keys():
+		if not game.buildings.has(cell):
+			_building_nodes[cell].queue_free()
+			_building_nodes.erase(cell)
+	for cell in game.buildings:
+		if not _building_nodes.has(cell):
+			var sprite_name: String = WorkBuildings.SPRITES[game.map.terrain_at(cell)]
+			# Towards the back of the hex, so its workers can be seen.
+			_building_nodes[cell] = _add_sprite(self, sprite_name, Hex.center(cell) - Vector2(0, 0.2), WorkBuildings.SIZE)
 
 
 func _update_turrets() -> void:
@@ -602,7 +774,7 @@ func _update_build_menu() -> void:
 		_build_menu.set_item_text(1, "Settlement" if allowed else "Settlement  (can't build here)")
 		_build_menu.set_item_disabled(1, not allowed)
 	elif selected_cell != null:
-		_build_menu.set_item_text(1, "Turret  (%s)" % _amount_text(Turret.COST))
+		_build_menu.set_item_text(1, "Turret  (%d gold)" % Turret.COST)
 		_build_menu.set_item_disabled(1, not game.players[game.my_index()].can_afford(Turret.COST))
 
 
@@ -859,12 +1031,12 @@ func _select(box: Rect2) -> void:
 
 func _update_info() -> void:
 	var me := game.my_index()
-	var income := game.income_of(me)
-	for i in _resource_labels.size():
-		var text := str(game.players[me].resources[i])
-		if income[i] != 0:
-			text += "  %+d" % income[i]  # what the next payout changes, after eating
-		_resource_labels[i].text = text
+	var player := game.players[me]
+	_account = game.run_market()[me]
+	_gold_label.text = "%d  +%.1f" % [player.gold, game.gold_income(me, _account)]
+	_tax_label.text = "Tax %d%%  (work %d%%)" % [roundi(player.tax * 100), roundi((1.0 - player.tax) * 100)]
+	_update_market()
+	_update_rivals()
 	var happiness := game.players[me].happiness
 	_happiness_bar.value = happiness
 	_happiness_bar.get_node("Mood").text = "Happiness %d" % roundi(happiness)
@@ -884,8 +1056,10 @@ func _update_info() -> void:
 		var tile := game.map.tile_at(hovered)
 		var owner_name := "nobody"
 		if tile.owner != Tile.NO_OWNER:
-			owner_name = "you" if tile.owner == me else ("NPC" if game.players[tile.owner].is_npc() else "opponent")
-		lines.append("Each worker makes %s    Owner: %s" % [_amount_text(tile.yields()), owner_name])
+			owner_name = "you" if tile.owner == me else PlayerSettings.NAMES[tile.owner]
+		lines.append("Each worker makes %s    Owner: %s" % [_amount_text(game.yields_at(hovered)), owner_name])
+		if game.buildings.has(hovered):
+			lines.append(WorkBuildings.NAMES[tile.terrain])
 		if tile.owner != Tile.NO_OWNER:
 			lines.append("Workers %d / %d" % [game.workers_on(hovered), Citizen.PER_HEX])
 		for id in game.settlements:
@@ -904,15 +1078,14 @@ func _update_info() -> void:
 		else:
 			for i in 2:
 				var type: String = ["warrior", "settler"][i]
-				var info: GDScript = Units.TYPES[type]
-				lines.append("[%d] Train %s (%s)" % [i + 1, type, _amount_text(info.COST)])
+				lines.append("[%d] Train %s (%d gold)" % [i + 1, type, game.train_cost(me, type)])
 	elif selected_units.any(func(id): return game.units[id].type == "settler"):
 		lines.append("Right click the settler to build a settlement")
 	_info.text = "\n".join(lines)
 	_info_panel.visible = not lines.is_empty()
 
 
-## Turns [oil, wood, stone, cows] into text, leaving out the zeros.
+## Turns amounts of [oil, wood, stone, cows] into text, leaving out the zeros.
 func _amount_text(amounts) -> String:
 	var parts := []
 	for i in amounts.size():

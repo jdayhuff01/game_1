@@ -35,8 +35,7 @@ func _build_menu() -> void:
 	_address.placeholder_text = "Host's Tailscale IP (100.x.x.x)"
 	box.add_child(_address)
 	_add_button(box, "Join", func(): join(_address.text.strip_edges()))
-	# The 0 is an NPC, which owns the units on the other side of the map.
-	_add_button(box, "Play alone (practice)", func(): _start_match([1, 0]))
+	_add_button(box, "Play against the computer", func(): _start_match([1]))
 
 	_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	box.add_child(_status)
@@ -85,19 +84,25 @@ func _on_peer_connected(id: int) -> void:
 		_start_match([1, id])
 
 
-## Host only: make the map and tell everyone to start.
-func _start_match(ids: Array) -> void:
+## Host only: make the map and tell everyone to start. "people" has the network
+## id of each person playing; the computer takes the other countries.
+func _start_match(people: Array) -> void:
+	var ids := people.duplicate()
+	while ids.size() < PlayerSettings.COUNT:
+		ids.append(0)
 	while true:
 		var values := WorldMap.generate(randi())
 		var map := WorldMap.new(values)
-		# The host starts in the top left corner and the other player opposite.
-		var inset := Vector2i.ONE * MapSettings.START_INSET
-		var corners := [inset, MapSettings.SIZE - Vector2i.ONE - inset]
+		# The host starts in the top left corner and the other player opposite, with
+		# the other two corners for the rest.
+		var near := MapSettings.START_INSET
+		var far := MapSettings.SIZE - Vector2i.ONE * (near + 1)
+		var corners := [Vector2i(near, near), far, Vector2i(far.x, near), Vector2i(near, far.y)]
 		var starts := corners.map(map.nearest_land)
 		# Retry if a corner is mostly sea, or the players can't reach each other on foot.
-		if Hex.distance(corners[0], starts[0]) <= MapSettings.START_MAX_DRIFT \
-				and Hex.distance(corners[1], starts[1]) <= MapSettings.START_MAX_DRIFT \
-				and not map.find_path(starts[0], starts[1]).is_empty():
+		if range(corners.size()).all(func(i):
+				return Hex.distance(corners[i], starts[i]) <= MapSettings.START_MAX_DRIFT \
+						and (i == 0 or not map.find_path(starts[0], starts[i]).is_empty())):
 			begin_match.rpc(values, starts, ids)
 			return
 

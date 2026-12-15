@@ -20,14 +20,14 @@ func is_land() -> bool:
 	return terrain != TerrainTypes.Type.WATER
 
 
-## What one worker on this hex makes each payout: only its terrain's resource.
-## Water can't be worked.
-func yields() -> PackedInt32Array:
-	var result := PackedInt32Array()
+## What one untaxed worker on this hex makes each payout: only its terrain's
+## resource, and more of it with a work building. Water can't be worked.
+func yields(built := false) -> PackedFloat32Array:
+	var result := PackedFloat32Array()
 	if not is_land():
 		return result
 	result.resize(Citizen.OUTPUT.size())  # all zeros
-	result[terrain] = Citizen.OUTPUT[terrain]
+	result[terrain] = Citizen.OUTPUT_BUILT if built else Citizen.OUTPUT[terrain]
 	return result
 
 

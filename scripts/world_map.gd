@@ -28,17 +28,18 @@ func _point_id(cell: Vector2i) -> int:
 
 
 static func generate(map_seed: int) -> Array:
-	var water := _make_noise(map_seed, 0.08)
+	var water := _make_noise(map_seed, WorldMapSettings.WATER_FREQUENCY)
 	# One noise map for each value, in the same order as the Terrain enum.
 	var noises: Array[FastNoiseLite] = []
 	for i in 4:
-		noises.append(_make_noise(map_seed + 1 + i, 0.03))
+		noises.append(_make_noise(map_seed + 1 + i,
+				WorldMapSettings.BIOME_FREQUENCY / WorldMapSettings.BIOME_SIZE))
 
 	var data := []
 	for y in MapSettings.SIZE.y:
 		for x in MapSettings.SIZE.x:
 			var entry := PackedFloat32Array()
-			if water.get_noise_2d(x, y) >= -0.25:
+			if water.get_noise_2d(x, y) >= WorldMapSettings.WATER_LEVEL:
 				for noise in noises:
 					# Noise runs from -1 to 1; shift it to 0 to 1 so it can be
 					# used as a resource amount.
