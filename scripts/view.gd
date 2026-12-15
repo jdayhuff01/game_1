@@ -11,11 +11,14 @@ const ZOOM_MIN := 6.0
 const ZOOM_MAX := 24.0
 const TOP_BAR_HEIGHT := 48.0  # pixels
 const BOTTOM_BAR_HEIGHT := 56.0
+const CARAVAN_SPEED := 5.0  # hexes a trade icon crosses each second
+const CARAVAN_TIME_MIN := 2.0  # seconds, so short trips can still be seen
 
 var game: Game
 var selected_units: Array = []
 var selected_settlement := -1
 var selected_cell = null  # the hex chosen for a turret, or null
+var menu_turret := -1  # the turret the menu was opened on, to demolish, or -1
 var menu_settler := -1  # the settler the build menu was opened on, or -1
 
 var _camera := Camera3D.new()
@@ -33,6 +36,9 @@ var _gold_label := Label.new()
 var _market_cells: Array = []  # for each resource, its [price, made, needed, stored, trade] labels
 var _rival_cells := {}  # player -> {name, citizens, happiness, tax, theirs, slider, embargo}
 var _account := {}  # what the next payout looks like for this player
+var _notice := Label.new()  # warns that someone is about to win
+var _result_panel := PanelContainer.new()  # shown once someone has
+var _result := Label.new()
 var _old_prices := PackedFloat32Array()  # as they were before the last change
 var _seen_prices := PackedFloat32Array()
 var _tax_label := Label.new()
@@ -58,8 +64,17 @@ var _planned: Array = []  # the picked sides, each [a, b]: the hexes either side
 var _planned_nodes := Node3D.new()  # the yellow blocks showing them
 var _painting = null  # while the left button is down in build mode: adding or removing
 var _mode_button := Button.new()
+var _economy_button := Button.new()  # opens and closes the panel below
+var _market_panel := PanelContainer.new()  # prices and rivals
 var _confirm_button := Button.new()
 var _build_hint := Label.new()
+var _trade_cells := {}  # [seller, buyer] -> Label, in the trade table of the Economy panel
+var _caravans: Array = []  # {sprite, from, to, age, delay, duration, color}, the icons walking between countries
+var _seen_payouts := -1
+var _build_tab := PanelContainer.new()  # the list of things to build, beside the Build button
+var _tab_walls := Button.new()
+var _tab_settler := Button.new()
+var _tab_warrior := Button.new()
 
 
 func _ready() -> void:
@@ -75,6 +90,8 @@ func _ready() -> void:
 	_textures["zombie"] = load(Zombie.SPRITE)
 	_textures["citizen"] = load(Citizen.SPRITE_PATH)
 	_textures["bullet"] = load(Bullet.SPRITE)
+	for icon_name in ResourceTypes.ICONS:
+		_textures["res_" + icon_name] = load("res://art/resources/%s.png" % icon_name)
 	_textures["sun"] = load(DayNightSettings.DAY_ICON)
 	_textures["moon"] = load(DayNightSettings.NIGHT_ICON)
 
@@ -113,6 +130,7 @@ func _ready() -> void:
 	layer.add_child(panel)
 	_build_top_bar(layer)
 	_build_market(layer)
+	_build_victory(layer)
 	_build_bottom_bar(layer)
 	_build_build_menu(layer)
 	add_child(layer)
@@ -201,7 +219,7 @@ func _add_icon(parent: Node, icon_name: String) -> void:
 ## A table in the top right: what each resource sells for, and how much of it
 ## your citizens make and need.
 func _build_market(layer: CanvasLayer) -> void:
-	var panel := PanelContainer.new()
+	var panel := _market_panel
 	panel.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
 	var column := VBoxContainer.new()
 	column.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -209,7 +227,15 @@ func _build_market(layer: CanvasLayer) -> void:
 	panel.offset_top = TOP_BAR_HEIGHT + 8
 	panel.offset_right = -8
 	panel.offset_left = -8
-	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	panel.visible = false  # until the Economy button is pressed
+	var background := StyleBoxFlat.new()  # solid, so the map doesn't show through
+	background.bg_color = Color("1b2430")
+	background.border_color = Color("5a4a2f")
+	background.set_border_width_all(3)
+	background.set_content_margin_all(12)
+	panel.add_theme_stylebox_override("panel", background)
+	# It catches clicks, so they don't also reach the map behind it.
+	panel.mouse_filter = Control.MOUSE_FILTER_STOP
 	layer.add_child(panel)
 	var table := GridContainer.new()
 	table.columns = 6
@@ -240,17 +266,18 @@ func _build_market(layer: CanvasLayer) -> void:
 			row.append(label)
 		_market_cells.append(row)
 	_build_rivals(column)
+	_build_trade_table(column)
 
 
 ## Under the prices: how each rival is doing, and what you charge on their goods.
 func _build_rivals(column: VBoxContainer) -> void:
 	var table := GridContainer.new()
-	table.columns = 6
+	table.columns = 7
 	table.add_theme_constant_override("h_separation", 12)
 	table.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	column.add_child(HSeparator.new())
 	column.add_child(table)
-	for heading in ["Rival", "Citizens", "Happy", "Tax", "On you", "Your tariff"]:
+	for heading in ["Rival", "Citizens", "Hexes", "Happy", "Tax", "On you", "Your tariff"]:
 		var label := Label.new()
 		label.text = heading
 		table.add_child(label)
@@ -258,7 +285,7 @@ func _build_rivals(column: VBoxContainer) -> void:
 		if other == game.my_index():
 			continue
 		var cells := {}
-		for key in ["name", "citizens", "happiness", "tax", "theirs"]:
+		for key in ["name", "citizens", "hexes", "happiness", "tax", "theirs"]:
 			var label := Label.new()
 			label.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT if key == "name" else HORIZONTAL_ALIGNMENT_RIGHT
 			table.add_child(label)
@@ -296,6 +323,80 @@ func _build_rivals(column: VBoxContainer) -> void:
 		_rival_cells[other] = cells
 
 
+## Who sold what to whom at the last payout, in gold at today's prices. Hover a
+## figure to see the goods. Sellers are the rows, buyers the columns.
+func _build_trade_table(column: VBoxContainer) -> void:
+	column.add_child(HSeparator.new())
+	var title := Label.new()
+	title.text = "Trade at the last payout (gold value, seller down, buyer across)"
+	column.add_child(title)
+	var table := GridContainer.new()
+	table.columns = game.players.size() + 3  # name, each country, the world, total
+	table.add_theme_constant_override("h_separation", 14)
+	table.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	column.add_child(table)
+	var parties := range(game.players.size()) + [Game.OUTSIDE]
+	var heading := Label.new()
+	heading.text = "Sold by"
+	table.add_child(heading)
+	for buyer in parties:
+		var label := Label.new()
+		label.text = _party_name(buyer)
+		label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		_color_party(label, buyer)
+		table.add_child(label)
+	var sold_heading := Label.new()
+	sold_heading.text = "Total"
+	sold_heading.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	table.add_child(sold_heading)
+	for seller in parties:
+		var name_label := Label.new()
+		name_label.text = _party_name(seller)
+		_color_party(name_label, seller)
+		table.add_child(name_label)
+		for buyer in parties:
+			var label := Label.new()
+			label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+			label.mouse_filter = Control.MOUSE_FILTER_STOP  # so the tooltip shows
+			table.add_child(label)
+			_trade_cells[[seller, buyer]] = label
+		var total := Label.new()
+		total.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		table.add_child(total)
+		_trade_cells[[seller, "total"]] = total
+
+
+func _party_name(party: int) -> String:
+	if party == Game.OUTSIDE:
+		return "World"
+	return "You" if party == game.my_index() else PlayerSettings.NAMES[party]
+
+
+func _color_party(label: Label, party: int) -> void:
+	if party != Game.OUTSIDE:
+		label.add_theme_color_override("font_color", game.players[party].color.lightened(0.3))
+
+
+func _update_trade_table() -> void:
+	if not _market_panel.visible:
+		return
+	var parties := range(game.players.size()) + [Game.OUTSIDE]
+	for seller in parties:
+		var sent := 0.0
+		for buyer in parties:
+			var label: Label = _trade_cells[[seller, buyer]]
+			var amounts := game.traded_last_payout(seller, buyer)
+			var value := game.value_of(amounts)
+			var goods := []
+			for i in amounts.size():
+				if amounts[i] >= 0.5:
+					goods.append("%d %s" % [roundi(amounts[i]), ResourceTypes.NAMES[i].to_lower()])
+			label.text = "-" if value < 0.5 else str(roundi(value))
+			label.tooltip_text = ", ".join(goods) if not goods.is_empty() else "Nothing"
+			sent += value
+		_trade_cells[[seller, "total"]].text = str(roundi(sent))
+
+
 func _tariff_text(rate: float) -> String:
 	return "Embargo" if rate == Economy.EMBARGO else "%d%%" % roundi(rate * 100)
 
@@ -306,6 +407,7 @@ func _update_rivals() -> void:
 		var rival := game.players[other]
 		var cells: Dictionary = _rival_cells[other]
 		cells.citizens.text = str(game.population_of(other))
+		cells.hexes.text = str(game.territory()[other])
 		cells.happiness.text = str(roundi(rival.happiness))
 		cells.tax.text = "%d%%" % roundi(rival.tax * 100)
 		cells.theirs.text = _tariff_text(rival.tariffs[me])
@@ -334,6 +436,58 @@ func _update_market() -> void:
 		# Plus is what rivals are buying from you, minus what you buy from them.
 		var trade := roundi(_account.sold[i] - _account.bought[i])
 		_market_cells[i][4].text = "%+d" % trade if trade != 0 else "0"
+
+
+func _build_victory(layer: CanvasLayer) -> void:
+	_notice.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
+	_notice.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	_notice.offset_bottom = -BOTTOM_BAR_HEIGHT - 8
+	_notice.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_notice.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_notice.add_theme_font_size_override("font_size", 20)
+	_notice.add_theme_color_override("font_color", Color("e8d36a"))
+	_notice.add_theme_color_override("font_outline_color", Color.BLACK)
+	_notice.add_theme_constant_override("outline_size", 6)
+	layer.add_child(_notice)
+
+	_result_panel.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
+	_result_panel.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	_result_panel.grow_vertical = Control.GROW_DIRECTION_BOTH
+	_result_panel.visible = false
+	layer.add_child(_result_panel)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 16)
+	_result_panel.add_child(box)
+	_result.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_result.add_theme_font_size_override("font_size", 28)
+	box.add_child(_result)
+	var leave := Button.new()
+	leave.text = "Back to menu"
+	leave.pressed.connect(func(): game.get_parent()._back_to_menu(""))
+	box.add_child(leave)
+
+
+func _update_victory() -> void:
+	var me := game.my_index()
+	var warnings := []
+	for player in game.players.size():
+		var counts: Array = game.held[player]
+		for i in 2:
+			if counts[i] > 0:
+				var goal := "%d citizens" % VictorySettings.POPULATION if i == 0 \
+						else "%d hexes" % VictorySettings.TERRITORY
+				var left: int = VictorySettings.HOLD_PAYOUTS + 1 - counts[i]
+				warnings.append("%s %s %s: wins in %d payout%s unless stopped" % [
+						"You" if player == me else PlayerSettings.NAMES[player],
+						"hold" if player == me else "holds", goal, left, "" if left == 1 else "s"])
+	if warnings.is_empty() and game.is_out(me):
+		warnings.append("Your country has fallen")
+	_notice.text = "\n".join(warnings)
+	_notice.visible = game.winner < 0
+	_result_panel.visible = game.winner >= 0
+	if game.winner >= 0:
+		var who := "You win" if game.winner == me else "%s wins" % PlayerSettings.NAMES[game.winner]
+		_result.text = "%s\n%s" % [who, game.win_reason]
 
 
 ## The bar along the bottom, with the button for build mode in its right corner.
@@ -374,21 +528,105 @@ func _build_bottom_bar(layer: CanvasLayer) -> void:
 	_build_hint.add_theme_font_size_override("font_size", 18)
 	_build_hint.size_flags_horizontal = Control.SIZE_EXPAND_FILL  # pushes the buttons right
 	row.add_child(_build_hint)
-	for button in [_confirm_button, _mode_button]:
+	_economy_button.text = "Economy (E)"
+	_economy_button.toggle_mode = true  # stays pressed in while the panel is open
+	_economy_button.toggled.connect(func(on): _market_panel.visible = on)
+	for button in [_economy_button, _confirm_button, _mode_button]:
 		button.add_theme_font_size_override("font_size", 18)
 		button.custom_minimum_size.x = 150
 		button.focus_mode = Control.FOCUS_NONE  # so it never swallows key presses
 		row.add_child(button)
 	_confirm_button.pressed.connect(_confirm_walls)
-	_mode_button.pressed.connect(func(): _set_build_mode(not _build_mode))
+	_mode_button.pressed.connect(func():
+		if _build_mode:
+			_set_build_mode(false)
+		else:
+			_build_tab.visible = not _build_tab.visible)
+	_build_build_tab(layer)
 	_set_build_mode(false)
+
+
+## The tab that opens above the Build button: walls, settlers and warriors.
+func _build_build_tab(layer: CanvasLayer) -> void:
+	_build_tab.anchor_left = 1.0
+	_build_tab.anchor_right = 1.0
+	_build_tab.anchor_top = 1.0
+	_build_tab.anchor_bottom = 1.0
+	_build_tab.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	_build_tab.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	_build_tab.offset_right = -12
+	_build_tab.offset_bottom = -BOTTOM_BAR_HEIGHT - 8
+	var background := StyleBoxFlat.new()
+	background.bg_color = Color("1b2430")
+	background.border_color = Color("5a4a2f")
+	background.set_border_width_all(3)
+	background.set_content_margin_all(10)
+	_build_tab.add_theme_stylebox_override("panel", background)
+	_build_tab.visible = false
+	layer.add_child(_build_tab)
+	var column := VBoxContainer.new()
+	column.add_theme_constant_override("separation", 6)
+	_build_tab.add_child(column)
+	var heading := Label.new()
+	heading.text = "Build"
+	heading.add_theme_font_size_override("font_size", 18)
+	column.add_child(heading)
+	for button in [_tab_walls, _tab_settler, _tab_warrior]:
+		button.add_theme_font_size_override("font_size", 18)
+		button.custom_minimum_size.x = 260
+		button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		button.focus_mode = Control.FOCUS_NONE
+		column.add_child(button)
+	_tab_walls.pressed.connect(func():
+		_build_tab.visible = false
+		_set_build_mode(true))
+	_tab_settler.pressed.connect(func(): _train_from_tab("settler"))
+	_tab_warrior.pressed.connect(func(): _train_from_tab("warrior"))
+
+
+## The settlement a unit would be trained in: the selected one, else any of yours
+## that is not busy. -1 if there is none.
+func _training_site() -> int:
+	var me := game.my_index()
+	if selected_settlement >= 0 and game.settlements.has(selected_settlement) \
+			and game.settlements[selected_settlement].owner == me \
+			and game.settlements[selected_settlement].training == "":
+		return selected_settlement
+	for id in game.settlements:
+		if game.settlements[id].owner == me and game.settlements[id].training == "":
+			return id
+	return -1
+
+
+func _train_from_tab(type: String) -> void:
+	var site := _training_site()
+	if site >= 0 and game.players[game.my_index()].can_afford(game.train_cost(game.my_index(), type)):
+		game.request_train.rpc_id(1, site, type)
+
+
+func _update_build_tab() -> void:
+	if not _build_tab.visible:
+		return
+	var me := game.my_index()
+	var gold: float = game.players[me].gold
+	_tab_walls.text = "Walls  (%d gold each)" % Walls.COST
+	var site := _training_site()
+	for entry in [[_tab_settler, "settler", "Settler"], [_tab_warrior, "warrior", "Warrior"]]:
+		var cost: int = game.train_cost(me, entry[1])
+		var note := ""
+		if site < 0:
+			note = "  (no free settlement)"
+		elif gold < cost:
+			note = "  (not enough gold)"
+		entry[0].text = "%s  (%d gold)%s" % [entry[2], cost, note]
+		entry[0].disabled = site < 0 or gold < cost
 
 
 # --- Build mode ---------------------------------------------------------------
 
 func _set_build_mode(on: bool) -> void:
 	_build_mode = on
-	_mode_button.text = "Done" if on else "Build walls"
+	_mode_button.text = "Done" if on else "Build"
 	_confirm_button.visible = on
 	_planned = []
 	_painting = null
@@ -397,6 +635,7 @@ func _set_build_mode(on: bool) -> void:
 		_build_menu.hide()
 		menu_settler = -1
 		selected_cell = null
+		menu_turret = -1
 		selected_units = []
 		selected_settlement = -1
 		_drag_start = null
@@ -452,6 +691,7 @@ func _confirm_walls() -> void:
 
 ## Keeps the bottom bar and the highlight under the mouse up to date.
 func _update_build_mode() -> void:
+	_update_build_tab()
 	var mouse := get_viewport().get_mouse_position()
 	_wall_preview.visible = false
 	if not _build_mode:
@@ -526,8 +766,8 @@ func _build_ground() -> void:
 
 func _all_cells() -> Array[Vector2i]:
 	var cells: Array[Vector2i] = []
-	for y in MapSettings.SIZE.y:
-		for x in MapSettings.SIZE.x:
+	for y in WorldMapSettings.SIZE.y:
+		for x in WorldMapSettings.SIZE.x:
 			cells.append(Vector2i(x, y))
 	return cells
 
@@ -596,6 +836,7 @@ func _process(delta: float) -> void:
 	_update_zombies(delta)
 	_update_citizens(delta)
 	_update_bullets(delta)
+	_update_caravans(delta)
 	_update_build_choice()
 	_update_build_mode()
 	_update_units(delta)
@@ -606,6 +847,65 @@ func _process(delta: float) -> void:
 	_update_info()
 	_update_day_night(delta)
 	_overlay.queue_redraw()
+
+
+## One icon walks from the seller to the buyer for each kind of goods that changed
+## hands at a payout, between the two closest settlements. Trade with the outside
+## world isn't drawn: it has no place on the map.
+func _update_caravans(delta: float) -> void:
+	if _seen_payouts < 0:
+		_seen_payouts = game.payouts  # joined part way through: don't replay old ones
+	if game.payouts != _seen_payouts:
+		_seen_payouts = game.payouts
+		_send_caravans()
+	for caravan in _caravans.duplicate():
+		caravan.age += delta
+		var t: float = (caravan.age - caravan.delay) / caravan.duration
+		caravan.sprite.visible = t >= 0.0
+		if t >= 1.0:
+			caravan.sprite.queue_free()
+			_caravans.erase(caravan)
+			continue
+		var along: Vector2 = caravan.from.lerp(caravan.to, clampf(t, 0.0, 1.0))
+		caravan.sprite.position = _to_3d(along, 0.15 + sin(clampf(t, 0.0, 1.0) * PI) * 0.35)
+
+
+func _send_caravans() -> void:
+	var queued := 0
+	for flow in game.last_trades:
+		if flow[0] == Game.OUTSIDE or flow[1] == Game.OUTSIDE or flow[3] < 0.5:
+			continue
+		var route := _closest_settlements(flow[0], flow[1])
+		if route.is_empty():
+			continue
+		var sprite := Sprite3D.new()
+		sprite.texture = _textures["res_" + ResourceTypes.ICONS[flow[2]]]
+		sprite.pixel_size = (0.3 + minf(flow[3] / 30.0, 0.3)) / sprite.texture.get_width()
+		sprite.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+		sprite.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST
+		sprite.alpha_cut = SpriteBase3D.ALPHA_CUT_DISCARD
+		sprite.visible = false
+		add_child(sprite)
+		var length: float = route[0].distance_to(route[1])
+		_caravans.append({"sprite": sprite, "from": route[0], "to": route[1], "age": 0.0,
+				"duration": maxf(length / CARAVAN_SPEED, CARAVAN_TIME_MIN),
+				"delay": queued * 0.3, "color": game.players[flow[0]].color})
+		queued += 1
+
+
+## The centres of the nearest pair of settlements, one from each of two countries.
+func _closest_settlements(a: int, b: int) -> Array:
+	var best := []
+	var best_distance := 1 << 30
+	for first in game.settlements.values():
+		for second in game.settlements.values():
+			if first.owner != a or second.owner != b:
+				continue
+			var distance := Hex.distance(first.cell, second.cell)
+			if distance < best_distance:
+				best_distance = distance
+				best = [Hex.center(first.cell), Hex.center(second.cell)]
+	return best
 
 
 func _update_buildings() -> void:
@@ -744,14 +1044,22 @@ func _update_build_choice() -> void:
 	var me := game.my_index()
 	# The settler may have died, or the hex been built on, since the menu opened.
 	if (menu_settler >= 0 and not game.units.has(menu_settler)) \
-			or (selected_cell != null and not game.can_build_on(me, selected_cell)):
+			or (selected_cell != null and not game.can_build_on(me, selected_cell)) \
+			or (menu_turret >= 0 and not game.turrets.has(menu_turret)):
 		_build_menu.hide()
 		menu_settler = -1
 		selected_cell = null
-	_selected_outline.visible = menu_settler >= 0 or selected_cell != null
+		menu_turret = -1
+	_selected_outline.visible = menu_settler >= 0 or selected_cell != null or menu_turret >= 0
 	if not _selected_outline.visible:
 		return
-	var cell: Vector2i = selected_cell if selected_cell != null else Hex.cell_at(game.units[menu_settler].pos)
+	var cell: Vector2i
+	if menu_turret >= 0:
+		cell = game.turrets[menu_turret].cell
+	elif selected_cell != null:
+		cell = selected_cell
+	else:
+		cell = Hex.cell_at(game.units[menu_settler].pos)
 	_selected_outline.mesh = _outline_mesh([cell], Color.WHITE, 0.08)
 	_update_build_menu()
 
@@ -769,7 +1077,10 @@ func _open_build_menu(mouse: Vector2) -> void:
 
 ## The choice can't be picked until it is allowed and you can pay for it.
 func _update_build_menu() -> void:
-	if menu_settler >= 0:
+	if menu_turret >= 0:
+		_build_menu.set_item_text(1, "Demolish turret  (+%d gold)" % (Turret.COST * Turret.REFUND))
+		_build_menu.set_item_disabled(1, false)
+	elif menu_settler >= 0:
 		var allowed := game.can_found_settlement(Hex.cell_at(game.units[menu_settler].pos))
 		_build_menu.set_item_text(1, "Settlement" if allowed else "Settlement  (can't build here)")
 		_build_menu.set_item_disabled(1, not allowed)
@@ -781,7 +1092,9 @@ func _update_build_menu() -> void:
 func _on_build_chosen(index: int) -> void:
 	if index != 1:
 		return
-	if menu_settler >= 0:
+	if menu_turret >= 0:
+		game.request_demolish_turret.rpc_id(1, menu_turret)
+	elif menu_settler >= 0:
 		game.request_found_settlement.rpc_id(1, menu_settler)
 	elif selected_cell != null:
 		game.request_build_turret.rpc_id(1, selected_cell)
@@ -791,6 +1104,7 @@ func _forget_build_choice() -> void:
 	if not _build_menu.visible:  # it may already have been opened again
 		menu_settler = -1
 		selected_cell = null
+		menu_turret = -1
 
 
 ## Right click: a build menu, if there is something to build there.
@@ -798,6 +1112,7 @@ func _right_click(mouse: Vector2) -> void:
 	var me := game.my_index()
 	menu_settler = -1
 	selected_cell = null
+	menu_turret = -1
 	for id in game.units:
 		var unit: Dictionary = game.units[id]
 		var pos := _drawn_pos(id)
@@ -807,6 +1122,11 @@ func _right_click(mouse: Vector2) -> void:
 			_open_build_menu(mouse)
 			return
 	var cell := _cell_under(mouse)
+	var turret_id := game.turret_at(cell)
+	if turret_id >= 0 and game.turrets[turret_id].owner == me:
+		menu_turret = turret_id
+		_open_build_menu(mouse)
+		return
 	if game.can_build_on(me, cell):
 		selected_cell = cell
 		_open_build_menu(mouse)
@@ -830,7 +1150,7 @@ func _drag_camera(from: Vector2, to: Vector2) -> void:
 
 
 func _place_camera() -> void:
-	var map_size := Vector2(MapSettings.SIZE.x + 0.5, MapSettings.SIZE.y * Hex.ROW_HEIGHT)
+	var map_size := Vector2(WorldMapSettings.SIZE.x + 0.5, WorldMapSettings.SIZE.y * Hex.ROW_HEIGHT)
 	_focus = _focus.clamp(Vector2(4, 3), map_size - Vector2(4, 3))
 	var tilt := deg_to_rad(CAMERA_TILT)
 	_camera.position = _to_3d(_focus) + Vector3(0, sin(tilt), cos(tilt)) * _zoom
@@ -956,7 +1276,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			if event.pressed:
 				# If the menu was open, this click only closes it. (The menu's choice is
 				# forgotten at the end of the frame, so it is still set here.)
-				if menu_settler < 0 and selected_cell == null:
+				if menu_settler < 0 and selected_cell == null and menu_turret < 0:
 					_drag_start = mouse
 			elif _drag_start != null:
 				_select(Rect2(_drag_start, mouse - _drag_start).abs())
@@ -983,6 +1303,12 @@ func _unhandled_input(event: InputEvent) -> void:
 			_set_build_mode(false)
 		elif event.keycode == KEY_ENTER and _build_mode:
 			_confirm_walls()
+		elif event.keycode == KEY_E:
+			_economy_button.button_pressed = not _economy_button.button_pressed
+		elif event.keycode == KEY_ESCAPE and _build_tab.visible:
+			_build_tab.visible = false
+		elif event.keycode == KEY_ESCAPE and _economy_button.button_pressed:
+			_economy_button.button_pressed = false
 		elif event.keycode == KEY_ESCAPE:
 			selected_units = []
 			selected_settlement = -1
@@ -1025,8 +1351,7 @@ func _select(box: Rect2) -> void:
 				selected_settlement = id
 		# None of your units was clicked, so it's an order to move there.
 		if not previous.is_empty():
-			selected_units = previous  # they stay selected
-			game.request_move.rpc_id(1, selected_units, target)
+			game.request_move.rpc_id(1, previous, target)  # and they are deselected
 
 
 func _update_info() -> void:
@@ -1037,6 +1362,8 @@ func _update_info() -> void:
 	_tax_label.text = "Tax %d%%  (work %d%%)" % [roundi(player.tax * 100), roundi((1.0 - player.tax) * 100)]
 	_update_market()
 	_update_rivals()
+	_update_trade_table()
+	_update_victory()
 	var happiness := game.players[me].happiness
 	_happiness_bar.value = happiness
 	_happiness_bar.get_node("Mood").text = "Happiness %d" % roundi(happiness)
@@ -1048,7 +1375,9 @@ func _update_info() -> void:
 		_happiness_fill.bg_color = Color("b5622a")  # making less
 	else:
 		_happiness_fill.bg_color = Color("a83a32")  # leaving
-	_countdown.text = "Citizens %d    Next in %d s" % [game.population_of(me), ceili(game.time_to_collect)]
+	_countdown.text = "Citizens %d/%d    Hexes %d/%d    Next in %d s" % [
+			game.population_of(me), VictorySettings.POPULATION,
+			game.territory()[me], VictorySettings.TERRITORY, ceili(game.time_to_collect)]
 	var lines := []
 	var mouse := get_viewport().get_mouse_position()
 	var hovered := _cell_under(mouse)
@@ -1105,6 +1434,11 @@ func _draw_health(pos: Vector2, health: float) -> void:
 
 
 func _draw_overlay() -> void:
+	# A line under each walking icon, in the colour of the country that sells.
+	for caravan in _caravans:
+		if caravan.sprite.visible:
+			_overlay.draw_line(_screen_of(caravan.from), _screen_of(caravan.to),
+					Color(caravan.color, 0.55), 2.0)
 	for id in game.units:
 		var unit: Dictionary = game.units[id]
 		_draw_health(_drawn_pos(id), unit.hp / Units.TYPES[unit.type].HP)

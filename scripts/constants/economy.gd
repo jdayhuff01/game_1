@@ -15,19 +15,19 @@ const RESERVE_PAYOUTS := 5.0
 
 # The market. Countries sell to each other at the market price, plus any tariff.
 # The outside world always buys and sells too, at worse prices.
-const WORLD_BUY := 0.9  # what it pays, as a share of the market price
-const WORLD_SELL := 1.15  # what it charges
+const WORLD_BUY := 0.2  # what it pays, as a share of the market price
+const WORLD_SELL := 3.00  # what it charges
 const EMBARGO := -1.0  # a "tariff" meaning no trade at all, either way
 # At no tariff citizens buy all they can from a rival. The share falls evenly as
 # the tariff rises, down to nothing at this one.
 const TARIFF_MAX := 0.5
 const TARIFF_STEP := 0.01
-const BASE_PRICE := 1.0
-const PRICE_MIN := 0.25
-const PRICE_MAX := 4.0
+const BASE_PRICE := 5.0
+const PRICE_MIN := 2.0
+const PRICE_MAX := 10.0
 const PRICE_POWER := 0.5  # how hard scarcity pushes a price
 const PRICE_SPEED := 0.2  # how far a price moves towards its target each payout
 # The rest of the world makes and uses this much of each resource every payout.
 # It stops a handful of citizens swinging prices wildly; make it smaller to give
 # players more say.
-const WORLD_TRADE := 200.0
+const WORLD_TRADE := 50.0

@@ -18,8 +18,12 @@ Hex tiles on a 3D ground, with 2D pixel sprites standing on them.
 | Esc (or drag a box over empty ground) | Deselect |
 | Right click your settler | Build menu: settlement |
 | Right click an empty hex you own | Build menu: turret |
+| Right click one of your turrets | Demolish it for a quarter of its cost back |
 | 1 / 2 | Selected settlement trains a warrior / settler |
-| Build walls button, bottom right | Enter build mode |
+| Economy button or E | Open or close prices and rivals (Esc also closes it) |
+| Build button, bottom right | Open the build tab: Walls, Settler, Warrior (Esc closes it) |
+| Build tab: Settler or Warrior | Train one in the selected settlement, or any free one |
+| Build tab: Walls | Enter wall mode |
 | Build mode: left click or drag along hex sides | Plan walls (click a planned one to remove it) |
 | Build mode: Build button or Enter | Build the planned walls |
 | Build mode: Done, Esc or right click | Leave build mode |
@@ -44,7 +48,7 @@ production no longer covers needs, so a well stocked country can carry a high ta
 **Work buildings.** Once stores are full, citizens save up and put up mines, lumber camps, quarries
 and farms by themselves. A worker on one makes 12, so richer land can bear more tax.
 
-One market sets a price for each resource, shown top right. What is made less than it is wanted
+One market sets a price for each resource, shown in the Economy panel. What is made less than it is wanted
 gets dearer. Prices start at 1, move a fifth of the way to their target each payout and stay
 between 0.25 and 4. Citizens work whichever hex earns the most. The numbers are in `scripts/constants/economy.gd`.
 
@@ -73,15 +77,23 @@ numbers are in `scripts/constants/cpu.gd`.
 
 Citizens use what they made, then buy what they lack. A rival sells at the market price plus your
 tariff, and the outside world always buys at 90% of the price and sells at 115%. Each rival has a
-tariff slider (0 to 50%) and an embargo box in the panel on the right. At 0% your citizens buy all
+tariff slider (0 to 50%) and an embargo box in the Economy panel. At 0% your citizens buy all
 they can from that rival, at 25% only half of what they lack, and at 50% nothing, so a middle
 tariff collects the most. You collect what your citizens pay. An embargo by either side stops trade
 both ways.
 
-The size of each patch of terrain is `BIOME_SIZE` in `scripts/constants/world_map.gd`.
+The map size, starting corners and size of each patch of terrain (`BIOME_SIZE`) are in `scripts/constants/world_map.gd`.
 
 Citizens leaving a miserable country move to the happiest rival that has happiness of 60 or more and
 room for them.
+
+## Winning
+Any of these wins the match. The numbers are in `scripts/constants/victory.gd`.
+
+- Have 60 citizens, and keep them for 5 more payouts.
+- Own 60 hexes, and keep them for 5 more payouts.
+- Be the only country with a settlement or a settler left.
+- After 45 minutes, whoever is closest to either target wins.
 
 ## Zombies
 When night falls a group of zombies appears near each settlement, on land nobody owns, and
@@ -96,7 +108,7 @@ a second. Turrets cannot be damaged yet. Its numbers are in
 `scripts/constants/buildables/defense/turret.gd`.
 
 ## Walls
-A wall costs 5 gold and takes 5 seconds to build. Press **Build walls**, pick as many
+A wall costs 5 gold and takes 5 seconds to build. Press **Build**, choose **Walls**, pick as many
 hex sides as you like, then press **Build**. At least one of the two hexes touching that side must be yours.
 Your own units walk through your walls; zombies and the other player's units can't. Zombies go
 around if they can, and break through if walls shut off every settlement. Its numbers are in
@@ -153,5 +165,5 @@ browser), keep it 16x16, save over it, and run the game again. Copy the new art
 to the other PC too, or you will each see different pictures.
 
 ## Not built yet
-Upgrading a settlement to a city, capturing settlements, winning or losing, fog of war, more unit types, buildings,
+Upgrading a settlement to a city, capturing settlements, fog of war, more unit types, buildings,
 technology, sound.

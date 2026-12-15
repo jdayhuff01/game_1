@@ -9,11 +9,11 @@ var astar := AStar2D.new()  # finds routes between connected points
 ## "tile_values" is what generate() returns: one array of values per hex.
 func _init(tile_values: Array) -> void:
 	for i in tile_values.size():
-		var cell := Vector2i(i % MapSettings.SIZE.x, i / MapSettings.SIZE.x)
+		var cell := Vector2i(i % WorldMapSettings.SIZE.x, i / WorldMapSettings.SIZE.x)
 		tiles.append(Tile.new(cell, tile_values[i]))
 	# One point for each land hex, joined to its land neighbours.
-	for y in MapSettings.SIZE.y:
-		for x in MapSettings.SIZE.x:
+	for y in WorldMapSettings.SIZE.y:
+		for x in WorldMapSettings.SIZE.x:
 			var cell := Vector2i(x, y)
 			if not is_land(cell):
 				continue
@@ -24,20 +24,20 @@ func _init(tile_values: Array) -> void:
 
 
 func _point_id(cell: Vector2i) -> int:
-	return cell.y * MapSettings.SIZE.x + cell.x
+	return cell.y * WorldMapSettings.SIZE.x + cell.x
 
 
-static func generate(map_seed: int) -> Array:
+static func generate(map_seed: int, biome_size := WorldMapSettings.BIOME_SIZE) -> Array:
 	var water := _make_noise(map_seed, WorldMapSettings.WATER_FREQUENCY)
 	# One noise map for each value, in the same order as the Terrain enum.
 	var noises: Array[FastNoiseLite] = []
 	for i in 4:
 		noises.append(_make_noise(map_seed + 1 + i,
-				WorldMapSettings.BIOME_FREQUENCY / WorldMapSettings.BIOME_SIZE))
+				WorldMapSettings.BIOME_FREQUENCY / biome_size))
 
 	var data := []
-	for y in MapSettings.SIZE.y:
-		for x in MapSettings.SIZE.x:
+	for y in WorldMapSettings.SIZE.y:
+		for x in WorldMapSettings.SIZE.x:
 			var entry := PackedFloat32Array()
 			if water.get_noise_2d(x, y) >= WorldMapSettings.WATER_LEVEL:
 				for noise in noises:
@@ -56,7 +56,7 @@ static func _make_noise(noise_seed: int, frequency: float) -> FastNoiseLite:
 
 
 func in_bounds(cell: Vector2i) -> bool:
-	return Rect2i(Vector2i.ZERO, MapSettings.SIZE).has_point(cell)
+	return Rect2i(Vector2i.ZERO, WorldMapSettings.SIZE).has_point(cell)
 
 
 ## The Tile object for a hex. The cell must be on the map.
@@ -79,8 +79,8 @@ func is_land(cell: Vector2i) -> bool:
 
 func nearest_land(target: Vector2i) -> Vector2i:
 	var best := Vector2i(-1, -1)
-	for y in MapSettings.SIZE.y:
-		for x in MapSettings.SIZE.x:
+	for y in WorldMapSettings.SIZE.y:
+		for x in WorldMapSettings.SIZE.x:
 			var cell := Vector2i(x, y)
 			if is_land(cell) and (best.x < 0 or cell.distance_squared_to(target) < best.distance_squared_to(target)):
 				best = cell
@@ -103,7 +103,7 @@ func find_path(from: Vector2i, to: Vector2i, blocked: Array = []) -> Array[Vecto
 			astar.disconnect_points(a, b)
 			cut.append([a, b])
 	for id in astar.get_id_path(_point_id(from), _point_id(to)):
-		path.append(Vector2i(id % MapSettings.SIZE.x, id / MapSettings.SIZE.x))
+		path.append(Vector2i(id % WorldMapSettings.SIZE.x, id / WorldMapSettings.SIZE.x))
 	for link in cut:
 		astar.connect_points(link[0], link[1])
 	if not path.is_empty():

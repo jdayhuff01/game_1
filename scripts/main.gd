@@ -95,13 +95,13 @@ func _start_match(people: Array) -> void:
 		var map := WorldMap.new(values)
 		# The host starts in the top left corner and the other player opposite, with
 		# the other two corners for the rest.
-		var near := MapSettings.START_INSET
-		var far := MapSettings.SIZE - Vector2i.ONE * (near + 1)
+		var near := WorldMapSettings.START_INSET
+		var far := WorldMapSettings.SIZE - Vector2i.ONE * (near + 1)
 		var corners := [Vector2i(near, near), far, Vector2i(far.x, near), Vector2i(near, far.y)]
 		var starts := corners.map(map.nearest_land)
 		# Retry if a corner is mostly sea, or the players can't reach each other on foot.
 		if range(corners.size()).all(func(i):
-				return Hex.distance(corners[i], starts[i]) <= MapSettings.START_MAX_DRIFT \
+				return Hex.distance(corners[i], starts[i]) <= WorldMapSettings.START_MAX_DRIFT \
 						and (i == 0 or not map.find_path(starts[0], starts[i]).is_empty())):
 			begin_match.rpc(values, starts, ids)
 			return

@@ -9,6 +9,7 @@ extends Node
 const SNAPSHOT_INTERVAL := 0.1  # seconds between state updates to the guest
 const ZOMBIES := -1  # stands in for a player number; every wall blocks zombies
 const NO_JOB := Vector2i(-1, -1)
+const OUTSIDE := -1  # stands in for a player number: the outside world, in trades
 var map: WorldMap
 var players: Array[Player] = []  # people first (index 0 is the host), then NPCs
 var starts: Array  # starting cell of each player
@@ -30,7 +31,18 @@ var prices := PackedFloat32Array([Economy.BASE_PRICE, Economy.BASE_PRICE, Econom
 
 var buildings := {}  # cell -> true: the hexes with a work building
 
+## What changed hands at the last payout, as [seller, buyer, resource, amount]
+## (OUTSIDE for the world), and how many payouts there have been. Both are sent to guests.
+var last_trades: Array = []
+var payouts := 0
+var _flows: Array = []  # filled in by run_market()
+
 var cpus: Array[CpuPlayer] = []  # host only: the countries the computer runs
+
+var winner := -1  # the player who has won, or -1 while the match is on
+var win_reason := ""
+## For each player, how many payouts in a row they've held [population, territory].
+var held: Array = []
 
 var _next_id := 1
 var _cpu_timer := 0.0
@@ -48,6 +60,8 @@ func setup(tile_values: Array, start_cells: Array, ids: Array) -> void:
 		players.append(Player.new(ids[i], PlayerSettings.COLORS[i]))
 		if ids[i] == 0:
 			cpus.append(CpuPlayer.new(i, CpuSettings.PERSONALITIES[cpus.size() % CpuSettings.PERSONALITIES.size()]))
+	for i in players.size():
+		held.append([0, 0])
 	if multiplayer.is_server():
 		# Only players with a starting cell begin with units.
 		for i in starts.size():
@@ -203,6 +217,16 @@ func gold_income(player: int, account: Dictionary) -> float:
 	return maxf(account.earned - account.cost, 0.0) * players[player].tax + account.duties
 
 
+## How much of each resource "seller" sent to "buyer" at the last payout. Either
+## can be OUTSIDE.
+func traded_last_payout(seller: int, buyer: int) -> PackedFloat32Array:
+	var total := PackedFloat32Array([0, 0, 0, 0])
+	for flow in last_trades:
+		if flow[0] == seller and flow[1] == buyer:
+			total[flow[2]] += flow[3]
+	return total
+
+
 func trades_between(a: int, b: int) -> bool:
 	return players[a].tariffs[b] != Economy.EMBARGO and players[b].tariffs[a] != Economy.EMBARGO
 
@@ -219,6 +243,7 @@ func rival_share(rate: float) -> float:
 ## in gold, "duties" is the tariffs in that cost, and "bought" and "sold" are the
 ## amounts traded with rivals.
 func run_market() -> Array:
+	_flows = []
 	var accounts := []
 	var lacking := []
 	var spare := []
@@ -282,10 +307,16 @@ func run_market() -> Array:
 				accounts[buyer].cost += amount * prices[i] * (1.0 + rate)
 				accounts[buyer].duties += amount * prices[i] * rate
 				accounts[seller].earned += amount * prices[i]
+				if amount > 0.0:
+					_flows.append([seller, buyer, i, amount])
 		# Whatever is left over is traded with the outside world.
 		for player in players.size():
 			accounts[player].cost += lacking[player][i] * prices[i] * Economy.WORLD_SELL
 			accounts[player].earned += spare[player][i] * prices[i] * Economy.WORLD_BUY
+			if lacking[player][i] > 0.0:
+				_flows.append([OUTSIDE, player, i, lacking[player][i]])
+			if spare[player][i] > 0.0:
+				_flows.append([player, OUTSIDE, i, spare[player][i]])
 	return accounts
 
 
@@ -423,6 +454,19 @@ func _build_turret(player: int, cell: Vector2i) -> void:
 
 
 @rpc("any_peer", "call_local", "reliable")
+func request_demolish_turret(turret_id: int) -> void:
+	_demolish_turret(_sender_index(), turret_id)
+
+
+## The owner can pull a turret down for a quarter of what it cost.
+func _demolish_turret(player: int, turret_id: int) -> void:
+	if player < 0 or not turrets.has(turret_id) or turrets[turret_id].owner != player:
+		return
+	turrets.erase(turret_id)
+	players[player].gold += Turret.COST * Turret.REFUND
+
+
+@rpc("any_peer", "call_local", "reliable")
 func request_build_wall(a: Vector2i, b: Vector2i) -> void:
 	var player := _sender_index()
 	if player < 0 or not can_build_wall(player, a, b) or not players[player].can_afford(Walls.COST):
@@ -457,23 +501,104 @@ func _sender_index() -> int:
 func _physics_process(delta: float) -> void:
 	if map == null or not multiplayer.is_server():
 		return
-	clock += delta
-	_run_walls(delta)
-	_move_units(delta)
-	_spawn_zombies(delta)
-	_run_zombies(delta)
-	_run_citizens(delta)
-	_run_bullets(delta)
-	_fight(delta)
-	_run_settlements(delta)
-	_run_turrets(delta)
-	_run_cpus(delta)
-	_collect(delta)
+	# Once someone has won, everything stops where it is.
+	if winner < 0:
+		clock += delta
+		_run_walls(delta)
+		_move_units(delta)
+		_spawn_zombies(delta)
+		_run_zombies(delta)
+		_run_citizens(delta)
+		_run_bullets(delta)
+		_fight(delta)
+		_run_settlements(delta)
+		_run_turrets(delta)
+		_run_cpus(delta)
+		_collect(delta)
+		_check_last_standing()
+		_check_time_limit()
 
 	_snapshot_timer += delta
 	if _snapshot_timer >= SNAPSHOT_INTERVAL and multiplayer.get_peers().size() > 0:
 		_snapshot_timer = 0.0
 		receive_state.rpc(_pack_state())
+
+
+# --- Winning (checked on the host) -------------------------------------------
+
+## How many hexes each player owns.
+func territory() -> PackedInt32Array:
+	var result := PackedInt32Array()
+	result.resize(players.size())
+	for tile in map.tiles:
+		if tile.owner != Tile.NO_OWNER:
+			result[tile.owner] += 1
+	return result
+
+
+## A player with no settlement and no settler to found one can't come back.
+func is_out(player: int) -> bool:
+	for settlement in settlements.values():
+		if settlement.owner == player:
+			return false
+	for unit in units.values():
+		if unit.owner == player and unit.type == "settler":
+			return false
+	return true
+
+
+## The nearer a player is to either target, the higher. 1 is there.
+func _progress(player: int, land: PackedInt32Array) -> float:
+	return maxf(float(population_of(player)) / VictorySettings.POPULATION,
+			float(land[player]) / VictorySettings.TERRITORY)
+
+
+## Whoever is furthest along among "contenders", with gold settling a tie.
+func _leader(contenders: Array) -> int:
+	var land := territory()
+	var best: int = contenders[0]
+	for player in contenders:
+		var ahead := _progress(player, land) - _progress(best, land)
+		if ahead > 0.0 or (ahead == 0.0 and players[player].gold > players[best].gold):
+			best = player
+	return best
+
+
+func _win(player: int, reason: String) -> void:
+	winner = player
+	win_reason = reason
+
+
+func _check_last_standing() -> void:
+	var left := range(players.size()).filter(func(player): return not is_out(player))
+	if left.size() == 1:
+		_win(left[0], "the last country standing")
+
+
+## Run at each payout: a target has to be held for several in a row.
+func _check_targets() -> void:
+	var land := territory()
+	var done := []
+	for player in players.size():
+		var reached := [population_of(player) >= VictorySettings.POPULATION,
+				land[player] >= VictorySettings.TERRITORY]
+		for i in 2:
+			held[player][i] = held[player][i] + 1 if reached[i] else 0
+		# The first payout at the target starts the count rather than adding to it.
+		if held[player].max() > VictorySettings.HOLD_PAYOUTS:
+			done.append(player)
+	if not done.is_empty():
+		var champion := _leader(done)
+		_win(champion, "%d citizens" % VictorySettings.POPULATION
+				if held[champion][0] > VictorySettings.HOLD_PAYOUTS
+				else "%d hexes of land" % VictorySettings.TERRITORY)
+
+
+func _check_time_limit() -> void:
+	if winner < 0 and VictorySettings.TIME_LIMIT > 0.0 and clock >= VictorySettings.TIME_LIMIT:
+		var everyone := range(players.size()).filter(func(player): return not is_out(player))
+		if not everyone.is_empty():
+			_win(_leader(everyone), "closest to a target when time ran out")
 
 
 func _run_cpus(delta: float) -> void:
@@ -943,9 +1068,12 @@ func _collect(delta: float) -> void:
 	time_to_collect += ResourceTypes.COLLECT_INTERVAL
 	_update_prices()
 	var accounts := run_market()
+	last_trades = _flows.duplicate()
+	payouts += 1
 	for i in players.size():
 		_feed_citizens(i, accounts[i])
 		_build_for_citizens(i)
+	_check_targets()
 
 
 func _spawn_unit(player: int, type: String, cell: Vector2i) -> void:
@@ -987,7 +1115,7 @@ func _pack_state() -> PackedByteArray:
 		packed_citizens.append_array([id, citizen.pos.x, citizen.pos.y,
 				citizen.settlement, citizen.job.x, citizen.job.y])
 	var state := [units, settlements, accounts, owners, time_to_collect, clock, turrets, packed_zombies, packed_bullets, packed_citizens, walls,
-			prices, buildings.keys()]
+			prices, buildings.keys(), winner, win_reason, held, last_trades, payouts]
 	return var_to_bytes(state).compress(FileAccess.COMPRESSION_GZIP)
 
 
@@ -1005,6 +1133,11 @@ func receive_state(packed: PackedByteArray) -> void:
 		players[i].reserves = state[2][i][4]
 		players[i].tariffs = state[2][i][5]
 	prices = state[11]
+	winner = state[13]
+	win_reason = state[14]
+	held = state[15]
+	last_trades = state[16]
+	payouts = state[17]
 	buildings = {}
 	for cell in state[12]:
 		buildings[cell] = true
