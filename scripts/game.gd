@@ -8,6 +8,7 @@ extends Node
 
 const SNAPSHOT_INTERVAL := 0.1  # seconds between state updates to the guest
 const ZOMBIES := -1  # stands in for a player number; every wall blocks zombies
+const NO_JOB := Vector2i(-1, -1)
 var map: WorldMap
 var players: Array[Player] = []  # people first (index 0 is the host), then NPCs
 var starts: Array  # starting cell of each player
@@ -18,11 +19,14 @@ var settlements := {}  # id -> {owner, cell, hp, training, time_left}
 var clock := 0.0  # seconds since the match started
 var turrets := {}  # id -> {owner, cell, time_left, reload}, where time_left 0 means finished
 var bullets := {}  # id -> {pos, angle, target}. The guest only gets pos and angle.
-var citizens := {}  # id -> {settlement, pos, goal, wait}. The guest only gets pos.
+## id -> {settlement, pos, goal, wait, job}, where job is the hex it works, or
+## NO_JOB. The guest doesn't get goal or wait.
+var citizens := {}
 
 var walls := {}  # id -> {owner, a, b, hp, time_left}; it stands on the edge between hexes a and b
 
 var _next_id := 1
+var _growth := {}  # settlement id -> the part of a citizen gained (+) or lost (-) so far
 var _snapshot_timer := 0.0
 var _was_night := false  # to notice the moment night falls
 var _spawn_progress := 0.0  # builds up at SPAWN_RATE; each whole 1 is a zombie
@@ -135,17 +139,66 @@ func time_left_in_phase() -> float:
 	return DayNightSettings.PHASE_LENGTH - fmod(clock, DayNightSettings.PHASE_LENGTH)
 
 
-## What a player collects every 20 seconds from all the tiles they own.
-func income_of(player: int) -> PackedInt32Array:
+## What a player's workers make each payout.
+func production_of(player: int) -> PackedInt32Array:
 	var total := PackedInt32Array()
-	total.resize(ResourceTypes.NAMES.size())  # all zeros
-	for tile in map.tiles:
-		if tile.owner != player:
+	total.resize(Citizen.OUTPUT.size())  # all zeros
+	for citizen in citizens.values():
+		if citizen.job == NO_JOB or not settlements.has(citizen.settlement) \
+				or settlements[citizen.settlement].owner != player:
 			continue
-		var amounts := tile.yields()
+		var amounts := map.tile_at(citizen.job).yields()
 		for i in amounts.size():
 			total[i] += amounts[i]
+	if players[player].happiness < Citizen.UNHAPPY:
+		for i in total.size():
+			total[i] = int(total[i] * Citizen.UNHAPPY_OUTPUT)
 	return total
+
+
+## How many citizens a player has.
+func population_of(player: int) -> int:
+	var count := 0
+	for citizen in citizens.values():
+		if settlements.has(citizen.settlement) and settlements[citizen.settlement].owner == player:
+			count += 1
+	return count
+
+
+## What the next payout adds to a player's stores, after their citizens have
+## eaten. Negative means the stores are running down.
+func income_of(player: int) -> PackedInt32Array:
+	var total := production_of(player)
+	total.resize(ResourceTypes.NAMES.size())  # gold too, which nobody makes yet
+	var people := population_of(player)
+	for i in Citizen.NEEDS.size():
+		total[i] -= people * Citizen.NEEDS[i]
+	return total
+
+
+func citizens_of(settlement_id: int) -> Array:
+	return citizens.values().filter(func(citizen): return citizen.settlement == settlement_id)
+
+
+## The hexes a settlement's citizens can work: its owner's land within reach.
+func work_cells(settlement_id: int) -> Array:
+	var settlement: Dictionary = settlements[settlement_id]
+	return Hex.area(settlement.cell, Settlement.CLAIM_RADIUS).filter(
+		func(cell): return map.in_bounds(cell) and map.is_land(cell) \
+				and map.tile_at(cell).owner == settlement.owner)
+
+
+## A settlement can't grow past the number of places there are to work.
+func capacity_of(settlement_id: int) -> int:
+	return work_cells(settlement_id).size() * Citizen.PER_HEX
+
+
+func workers_on(cell: Vector2i) -> int:
+	var count := 0
+	for citizen in citizens.values():
+		if citizen.job == cell:
+			count += 1
+	return count
 
 
 ## Gives a player every unowned tile among "cells".
@@ -203,7 +256,8 @@ func request_found_settlement(unit_id: int) -> void:
 	var settlement_id := _take_id()
 	settlements[settlement_id] = {"owner": player, "cell": cell, "hp": Settlement.HP, "training": "", "time_left": 0.0}
 	_claim(player, Hex.area(cell, Settlement.CLAIM_RADIUS))
-	_spawn_citizen(settlement_id)
+	for i in Citizen.START_COUNT:
+		_spawn_citizen(settlement_id)
 	units.erase(unit_id)
 	_retarget_zombies()
 
@@ -334,21 +388,103 @@ func _fight(delta: float) -> void:
 
 
 # --- Citizens (host only) ----------------------------------------------------
-# They are only there to bring a settlement to life: nothing can select or hurt them.
+# Each one works a hex and uses up resources. Until there is a market, what they
+# make and eat goes through their owner's stores.
 
 func _spawn_citizen(settlement_id: int) -> void:
 	# Just in front of the settlement, so it isn't hidden behind the picture.
 	var pos := Hex.center(settlements[settlement_id].cell) + Vector2(0, Citizen.ROAM)
-	citizens[_take_id()] = {"settlement": settlement_id, "pos": pos, "goal": pos, "wait": 1.0}
+	var citizen := {"settlement": settlement_id, "pos": pos, "goal": pos, "wait": 0.0, "job": NO_JOB}
+	citizens[_take_id()] = citizen
+	_choose_job(citizen)
 
 
-## Stroll to a spot, stand a while, pick another spot.
+## Takes the free hex that helps most with whatever its owner is shortest of.
+## A hex that stays no better than the current job doesn't tempt it away.
+func _choose_job(citizen: Dictionary) -> void:
+	var owner: int = settlements[citizen.settlement].owner
+	var current: Vector2i = citizen.job
+	citizen.job = NO_JOB  # so its own work isn't counted
+	# What the stores will hold once everyone else has done their work.
+	var expected := production_of(owner)
+	for i in expected.size():
+		expected[i] += players[owner].resources[i]
+	var best := NO_JOB
+	var best_score := 0.0
+	var cells := work_cells(citizen.settlement)
+	if cells.has(current):
+		cells.push_front(current)  # first, so it wins a tie
+	for cell in cells:
+		if workers_on(cell) >= Citizen.PER_HEX:
+			continue
+		var amounts := map.tile_at(cell).yields()
+		var score := 0.0
+		for i in amounts.size():
+			score += float(amounts[i]) / (expected[i] + 1)
+		if score > best_score:
+			best = cell
+			best_score = score
+	citizen.job = best
+
+
+## How happiness changes at a payout, given what's in the stores before eating.
+func happiness_change(stores: PackedInt32Array, people: int) -> float:
+	var missing := 0.0  # 1.0 for each resource there is none of at all
+	for i in Citizen.NEEDS.size():
+		var needed: int = people * Citizen.NEEDS[i]
+		if stores[i] < needed:
+			missing += 1.0 - float(stores[i]) / needed
+	if missing == 0.0:
+		return Citizen.HAPPINESS_GAIN
+	return -Citizen.HAPPINESS_LOSS * (pow(Citizen.LOSS_BASE, missing) - 1.0)
+
+
+## Run at each payout, after the workers' output has been added: everyone eats,
+## happiness moves, settlements grow or shrink, then some citizens rethink their jobs.
+func _feed_citizens(player: int) -> void:
+	var people := population_of(player)
+	if people == 0:
+		return
+	var owner := players[player]
+	owner.happiness = clampf(owner.happiness + happiness_change(owner.resources, people), 0.0, 100.0)
+	for i in Citizen.NEEDS.size():
+		owner.resources[i] = maxi(owner.resources[i] - people * Citizen.NEEDS[i], 0)
+
+	var rate := 0.0
+	if owner.happiness >= Citizen.CONTENT:
+		rate = Citizen.GROWTH_RATE
+	elif owner.happiness < Citizen.MISERABLE:
+		rate = -Citizen.LEAVE_RATE
+	for id in settlements:
+		if settlements[id].owner != player:
+			continue
+		var residents := citizens_of(id).size()
+		_growth[id] = _growth.get(id, 0.0) + residents * rate
+		var change := int(_growth[id])  # whole citizens only; the rest carries over
+		_growth[id] -= change
+		if change > 0:
+			for i in mini(change, capacity_of(id) - residents):
+				_spawn_citizen(id)
+		elif change < 0:
+			# The last citizen always stays, so a settlement can recover.
+			var leaving := mini(-change, residents - 1)
+			for citizen_id in citizens.keys():
+				if leaving <= 0:
+					break
+				if citizens[citizen_id].settlement == id:
+					citizens.erase(citizen_id)
+					leaving -= 1
+
+	for citizen in citizens.values():
+		if settlements[citizen.settlement].owner == player \
+				and (citizen.job == NO_JOB or randf() < Citizen.JOB_REVIEW_CHANCE):
+			_choose_job(citizen)
+
+
+## Walk to work, then potter about there.
 func _run_citizens(delta: float) -> void:
-	for id in citizens.keys():
-		var citizen: Dictionary = citizens[id]
-		if not settlements.has(citizen.settlement):
-			citizens.erase(id)  # its home was destroyed
-		elif citizen.pos != citizen.goal:
+	for citizen in citizens.values():
+		if citizen.pos != citizen.goal:
 			citizen.pos = citizen.pos.move_toward(citizen.goal, Citizen.SPEED * delta)
 		elif citizen.wait > 0.0:
 			citizen.wait -= delta
@@ -357,17 +493,13 @@ func _run_citizens(delta: float) -> void:
 			citizen.wait = randf_range(0.0, Citizen.MAX_PAUSE)
 
 
-## A spot on the citizen's own hex or one next to it, among the land its
-## settlement's owner has. Moving one hex at a time means it never cuts across
-## water or someone else's ground.
+## A spot on the hex it works. One that isn't next to that hex goes by way of the
+## settlement, so it never cuts across water or someone else's ground.
 func _stroll_goal(citizen: Dictionary) -> Vector2:
-	var settlement: Dictionary = settlements[citizen.settlement]
-	var here := Hex.cell_at(citizen.pos)
-	var choices := Hex.area(here, 1).filter(func(cell):
-		return Hex.distance(cell, settlement.cell) <= Settlement.CLAIM_RADIUS \
-				and map.in_bounds(cell) and map.is_land(cell) \
-				and map.tile_at(cell).owner == settlement.owner)
-	var cell: Vector2i = choices.pick_random()
+	var home: Vector2i = settlements[citizen.settlement].cell
+	var cell: Vector2i = home if citizen.job == NO_JOB else citizen.job
+	if Hex.distance(Hex.cell_at(citizen.pos), cell) > 1:
+		cell = home
 	return Hex.center(cell) + Vector2.from_angle(randf() * TAU) * randf() * Citizen.ROAM
 
 
@@ -477,6 +609,10 @@ func _damage_wall(id: int, damage: float) -> void:
 func _destroy_settlement(id: int) -> void:
 	var lost: Dictionary = settlements[id]
 	settlements.erase(id)
+	_growth.erase(id)
+	for citizen_id in citizens.keys():
+		if citizens[citizen_id].settlement == id:
+			citizens.erase(citizen_id)  # its home was destroyed
 	for cell in Hex.area(lost.cell, Settlement.CLAIM_RADIUS):
 		if map.in_bounds(cell) and map.tile_at(cell).owner == lost.owner:
 			map.tile_at(cell).owner = Tile.NO_OWNER
@@ -541,16 +677,17 @@ func _run_bullets(delta: float) -> void:
 			bullet.pos = bullet.pos.move_toward(zombie.pos, step)
 
 
-## Every 20 seconds, all owned tiles pay their owners at once.
+## Every COLLECT_INTERVAL seconds: workers hand in what they made, then eat.
 func _collect(delta: float) -> void:
 	time_to_collect -= delta
 	if time_to_collect > 0.0:
 		return
 	time_to_collect += ResourceTypes.COLLECT_INTERVAL
 	for i in players.size():
-		var amounts := income_of(i)
+		var amounts := production_of(i)
 		for r in amounts.size():
 			players[i].resources[r] += amounts[r]
+		_feed_citizens(i)
 
 
 func _spawn_unit(player: int, type: String, cell: Vector2i) -> void:
@@ -585,10 +722,13 @@ func _pack_state() -> PackedByteArray:
 	for id in bullets:
 		var bullet: Dictionary = bullets[id]
 		packed_bullets.append_array([id, bullet.pos.x, bullet.pos.y, bullet.angle])
-	var packed_citizens := PackedFloat32Array()  # id, x, y, and so on
+	var packed_citizens := PackedFloat32Array()  # id, x, y, settlement, job x, job y, and so on
 	for id in citizens:
-		packed_citizens.append_array([id, citizens[id].pos.x, citizens[id].pos.y])
-	var state := [units, settlements, resources, owners, time_to_collect, clock, turrets, packed_zombies, packed_bullets, packed_citizens, walls]
+		var citizen: Dictionary = citizens[id]
+		packed_citizens.append_array([id, citizen.pos.x, citizen.pos.y,
+				citizen.settlement, citizen.job.x, citizen.job.y])
+	var state := [units, settlements, resources, owners, time_to_collect, clock, turrets, packed_zombies, packed_bullets, packed_citizens, walls,
+			players.map(func(player): return player.happiness)]
 	return var_to_bytes(state).compress(FileAccess.COMPRESSION_GZIP)
 
 
@@ -599,6 +739,7 @@ func receive_state(packed: PackedByteArray) -> void:
 	settlements = state[1]
 	for i in players.size():
 		players[i].resources = state[2][i]
+		players[i].happiness = state[11][i]
 	for i in map.tiles.size():
 		map.tiles[i].owner = state[3][i] - 1
 	time_to_collect = state[4]
@@ -612,5 +753,6 @@ func receive_state(packed: PackedByteArray) -> void:
 	for i in range(0, state[8].size(), 4):
 		bullets[int(state[8][i])] = {"pos": Vector2(state[8][i + 1], state[8][i + 2]), "angle": state[8][i + 3]}
 	citizens = {}
-	for i in range(0, state[9].size(), 3):
-		citizens[int(state[9][i])] = {"pos": Vector2(state[9][i + 1], state[9][i + 2])}
+	for i in range(0, state[9].size(), 6):
+		citizens[int(state[9][i])] = {"pos": Vector2(state[9][i + 1], state[9][i + 2]),
+				"settlement": int(state[9][i + 3]), "job": Vector2i(int(state[9][i + 4]), int(state[9][i + 5]))}

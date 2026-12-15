@@ -26,15 +26,30 @@ Hex tiles on a 3D ground, with 2D pixel sprites standing on them.
 | Hold the scroll wheel down and drag | Move the camera |
 | Mouse wheel | Zoom |
 
-## Resources
-Building a settlement claims every unowned hex within `CLAIM_RADIUS` of it. Every 20 seconds each
-owned hex gives its owner oil, wood, stone and cows: each of its values times 10,
-rounded up.
+## Resources and citizens
+Building a settlement claims every unowned hex within `CLAIM_RADIUS` of it and brings 3 citizens.
+Each citizen picks a hex to work, at most 2 to a hex, favouring whatever you are shortest of. A hex
+makes only its terrain's resource: forest gives wood, mountain stone, plains cows (6 each per
+worker) and desert oil (2). Land with nobody working it gives nothing.
 
-## Citizens
-Each new settlement spawns a citizen who wanders the settlement's own land. Citizens are only
-for show: they can't be selected or hurt, and they vanish if the settlement is destroyed.
-Their numbers are in `scripts/constants/sprites/citizen.gd`.
+Every 30 seconds the workers add what they made to your stores, then each citizen uses 1 oil,
+1 wood, 1 stone and 1 cow.
+
+The happiness bar (0 to 100, starting at 60) rises by 5 when every need is met and falls when any
+is short. Spare of one resource never makes up for lacking another, and the fall grows
+exponentially: going wholly without 1, 2, 3 or 4 resources costs 5, 15, 35 or 75.
+
+| Happiness | Effect |
+|---|---|
+| 60 and up | Settlements grow 5%, up to 2 citizens for each hex |
+| 40 to 59 | No change |
+| 25 to 39 | Workers make a quarter less |
+| Below 25 | Workers make a quarter less, and 5% of citizens leave |
+
+The last citizen in a settlement always stays.
+
+Citizens can't be selected or hurt, and they vanish if their settlement is destroyed. Their numbers
+are in `scripts/constants/sprites/citizen.gd`.
 
 ## Zombies
 When night falls a group of zombies appears near each settlement, on land nobody owns, and

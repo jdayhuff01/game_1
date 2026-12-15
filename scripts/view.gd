@@ -24,6 +24,8 @@ var _zoom := 12.0  # how far away the camera is
 var _info := Label.new()
 var _info_panel := PanelContainer.new()
 var _countdown := Label.new()
+var _happiness_bar := ProgressBar.new()
+var _happiness_fill := StyleBoxFlat.new()
 var _phase_icon := TextureRect.new()  # sun or moon
 var _phase_timer := Label.new()
 var _night := ColorRect.new()  # see-through dark sheet over the world
@@ -150,6 +152,19 @@ func _build_top_bar(layer: CanvasLayer) -> void:
 		number.add_theme_font_size_override("font_size", 20)
 		item.add_child(number)
 		_resource_labels.append(number)
+
+	_happiness_bar.custom_minimum_size = Vector2(160, 24)
+	_happiness_bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_happiness_bar.show_percentage = false
+	_happiness_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_happiness_bar.add_theme_stylebox_override("fill", _happiness_fill)
+	var mood := Label.new()
+	mood.name = "Mood"
+	mood.set_anchors_preset(Control.PRESET_FULL_RECT)
+	mood.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	mood.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_happiness_bar.add_child(mood)
+	row.add_child(_happiness_bar)
 
 	_countdown.add_theme_font_size_override("font_size", 20)
 	_countdown.add_theme_color_override("font_color", Color("e8d36a"))
@@ -847,10 +862,21 @@ func _update_info() -> void:
 	var income := game.income_of(me)
 	for i in _resource_labels.size():
 		var text := str(game.players[me].resources[i])
-		if income[i] > 0:
-			text += "  +%d" % income[i]  # what the next payout adds
+		if income[i] != 0:
+			text += "  %+d" % income[i]  # what the next payout changes, after eating
 		_resource_labels[i].text = text
-	_countdown.text = "Next in %d s" % ceili(game.time_to_collect)
+	var happiness := game.players[me].happiness
+	_happiness_bar.value = happiness
+	_happiness_bar.get_node("Mood").text = "Happiness %d" % roundi(happiness)
+	if happiness >= Citizen.CONTENT:
+		_happiness_fill.bg_color = Color("3f8f4a")  # growing
+	elif happiness >= Citizen.UNHAPPY:
+		_happiness_fill.bg_color = Color("a8862c")  # steady
+	elif happiness >= Citizen.MISERABLE:
+		_happiness_fill.bg_color = Color("b5622a")  # making less
+	else:
+		_happiness_fill.bg_color = Color("a83a32")  # leaving
+	_countdown.text = "Citizens %d    Next in %d s" % [game.population_of(me), ceili(game.time_to_collect)]
 	var lines := []
 	var mouse := get_viewport().get_mouse_position()
 	var hovered := _cell_under(mouse)
@@ -859,10 +885,14 @@ func _update_info() -> void:
 		var owner_name := "nobody"
 		if tile.owner != Tile.NO_OWNER:
 			owner_name = "you" if tile.owner == me else ("NPC" if game.players[tile.owner].is_npc() else "opponent")
-		lines.append("Hex gives %s    Owner: %s" % [_amount_text(tile.yields()), owner_name])
-		for settlement in game.settlements.values():
+		lines.append("Each worker makes %s    Owner: %s" % [_amount_text(tile.yields()), owner_name])
+		if tile.owner != Tile.NO_OWNER:
+			lines.append("Workers %d / %d" % [game.workers_on(hovered), Citizen.PER_HEX])
+		for id in game.settlements:
+			var settlement: Dictionary = game.settlements[id]
 			if settlement.cell == hovered:
 				lines.append("Settlement HP %d / %d" % [ceili(settlement.hp), Settlement.HP])
+				lines.append("Citizens %d / %d" % [game.citizens_of(id).size(), game.capacity_of(id)])
 		var turret_id := game.turret_at(hovered)
 		if turret_id >= 0:
 			var left: float = game.turrets[turret_id].time_left

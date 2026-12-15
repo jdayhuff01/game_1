@@ -20,15 +20,14 @@ func is_land() -> bool:
 	return terrain != TerrainTypes.Type.WATER
 
 
-## What the owner gets each time: each value times 10, rounded up.
-## Water has no values, so it gives nothing.
+## What one worker on this hex makes each payout: only its terrain's resource.
+## Water can't be worked.
 func yields() -> PackedInt32Array:
 	var result := PackedInt32Array()
-	for value in values:
-		if value == max(values):
-			result.append(2)
-		else:
-			result.append(1)
+	if not is_land():
+		return result
+	result.resize(Citizen.OUTPUT.size())  # all zeros
+	result[terrain] = Citizen.OUTPUT[terrain]
 	return result
 
 

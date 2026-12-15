@@ -4,6 +4,7 @@ extends RefCounted
 
 var peer_id: int  # which computer they play on; 0 means an NPC
 var color: Color
+var happiness := Citizen.HAPPINESS_START  # how their citizens feel, 0 to 100
 var resources := PackedInt32Array(ResourceTypes.STARTING)  # [oil, wood, stone, cows, gold]
 
 
