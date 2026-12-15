@@ -38,6 +38,7 @@ var _build_menu := PopupMenu.new()  # the drop-down list of things to build
 var _turret_nodes := {}  # turret id -> {root, sprite}
 var _zombie_nodes := {}  # zombie id -> Sprite3D
 var _bullet_nodes := {}  # bullet id -> Sprite3D
+var _citizen_nodes := {}  # citizen id -> Sprite3D
 var _textures := {}
 
 
@@ -49,6 +50,7 @@ func _ready() -> void:
 	_textures["settlement"] = load(Settlement.SPRITE)
 	_textures["turret"] = load(Turret.SPRITE)
 	_textures["zombie"] = load(Zombie.SPRITE)
+	_textures["citizen"] = load(Citizen.SPRITE_PATH)
 	_textures["bullet"] = load(Bullet.SPRITE)
 	_textures["sun"] = load(DayNightSettings.DAY_ICON)
 	_textures["moon"] = load(DayNightSettings.NIGHT_ICON)
@@ -264,6 +266,7 @@ func _process(delta: float) -> void:
 	_update_settlements()
 	_update_turrets()
 	_update_zombies(delta)
+	_update_citizens(delta)
 	_update_bullets(delta)
 	_update_build_choice()
 	_update_units(delta)
@@ -312,6 +315,19 @@ func _update_zombies(delta: float) -> void:
 		if not _zombie_nodes.has(id):
 			_zombie_nodes[id] = _add_sprite(self, "zombie", pos, Zombie.SIZE)
 		var sprite: Sprite3D = _zombie_nodes[id]
+		sprite.position = sprite.position.lerp(_to_3d(pos), minf(delta * 15.0, 1.0))
+
+
+func _update_citizens(delta: float) -> void:
+	for id in _citizen_nodes.keys():
+		if not game.citizens.has(id):
+			_citizen_nodes[id].queue_free()
+			_citizen_nodes.erase(id)
+	for id in game.citizens:
+		var pos: Vector2 = game.citizens[id].pos
+		if not _citizen_nodes.has(id):
+			_citizen_nodes[id] = _add_sprite(self, "citizen", pos, Citizen.SIZE)
+		var sprite: Sprite3D = _citizen_nodes[id]
 		sprite.position = sprite.position.lerp(_to_3d(pos), minf(delta * 15.0, 1.0))
 
 

@@ -17,6 +17,7 @@ var settlements := {}  # id -> {owner, cell, hp, training, time_left}
 var clock := 0.0  # seconds since the match started
 var turrets := {}  # id -> {owner, cell, time_left, reload}, where time_left 0 means finished
 var bullets := {}  # id -> {pos, angle, target}. The guest only gets pos and angle.
+var citizens := {}  # id -> {settlement, pos, goal, wait}. The guest only gets pos.
 
 var _next_id := 1
 var _snapshot_timer := 0.0
@@ -158,8 +159,10 @@ func request_found_settlement(unit_id: int) -> void:
 	var cell := Hex.cell_at(unit.pos)
 	if unit.owner != player or unit.type != "settler" or not can_found_settlement(cell):
 		return
-	settlements[_take_id()] = {"owner": player, "cell": cell, "hp": Settlement.HP, "training": "", "time_left": 0.0}
+	var settlement_id := _take_id()
+	settlements[settlement_id] = {"owner": player, "cell": cell, "hp": Settlement.HP, "training": "", "time_left": 0.0}
 	_claim(player, Hex.area(cell, Settlement.CLAIM_RADIUS))
+	_spawn_citizen(settlement_id)
 	units.erase(unit_id)
 	_retarget_zombies()
 
@@ -202,6 +205,7 @@ func _physics_process(delta: float) -> void:
 	_move_units(delta)
 	_spawn_zombies(delta)
 	_run_zombies(delta)
+	_run_citizens(delta)
 	_run_bullets(delta)
 	_fight(delta)
 	_run_settlements(delta)
@@ -249,6 +253,44 @@ func _fight(delta: float) -> void:
 	for id in zombies.keys():
 		if zombies[id].hp <= 0.0:
 			zombies.erase(id)
+
+
+# --- Citizens (host only) ----------------------------------------------------
+# They are only there to bring a settlement to life: nothing can select or hurt them.
+
+func _spawn_citizen(settlement_id: int) -> void:
+	# Just in front of the settlement, so it isn't hidden behind the picture.
+	var pos := Hex.center(settlements[settlement_id].cell) + Vector2(0, Citizen.ROAM)
+	citizens[_take_id()] = {"settlement": settlement_id, "pos": pos, "goal": pos, "wait": 1.0}
+
+
+## Stroll to a spot, stand a while, pick another spot.
+func _run_citizens(delta: float) -> void:
+	for id in citizens.keys():
+		var citizen: Dictionary = citizens[id]
+		if not settlements.has(citizen.settlement):
+			citizens.erase(id)  # its home was destroyed
+		elif citizen.pos != citizen.goal:
+			citizen.pos = citizen.pos.move_toward(citizen.goal, Citizen.SPEED * delta)
+		elif citizen.wait > 0.0:
+			citizen.wait -= delta
+		else:
+			citizen.goal = _stroll_goal(citizen)
+			citizen.wait = randf_range(0.0, Citizen.MAX_PAUSE)
+
+
+## A spot on the citizen's own hex or one next to it, among the land its
+## settlement's owner has. Moving one hex at a time means it never cuts across
+## water or someone else's ground.
+func _stroll_goal(citizen: Dictionary) -> Vector2:
+	var settlement: Dictionary = settlements[citizen.settlement]
+	var here := Hex.cell_at(citizen.pos)
+	var choices := Hex.area(here, 1).filter(func(cell):
+		return Hex.distance(cell, settlement.cell) <= Settlement.CLAIM_RADIUS \
+				and map.in_bounds(cell) and map.is_land(cell) \
+				and map.tile_at(cell).owner == settlement.owner)
+	var cell: Vector2i = choices.pick_random()
+	return Hex.center(cell) + Vector2.from_angle(randf() * TAU) * randf() * Citizen.ROAM
 
 
 # --- Zombies (host only) -----------------------------------------------------
@@ -448,7 +490,10 @@ func _pack_state() -> PackedByteArray:
 	for id in bullets:
 		var bullet: Dictionary = bullets[id]
 		packed_bullets.append_array([id, bullet.pos.x, bullet.pos.y, bullet.angle])
-	var state := [units, settlements, resources, owners, time_to_collect, clock, turrets, packed_zombies, packed_bullets]
+	var packed_citizens := PackedFloat32Array()  # id, x, y, and so on
+	for id in citizens:
+		packed_citizens.append_array([id, citizens[id].pos.x, citizens[id].pos.y])
+	var state := [units, settlements, resources, owners, time_to_collect, clock, turrets, packed_zombies, packed_bullets, packed_citizens]
 	return var_to_bytes(state).compress(FileAccess.COMPRESSION_GZIP)
 
 
@@ -470,3 +515,6 @@ func receive_state(packed: PackedByteArray) -> void:
 	bullets = {}
 	for i in range(0, state[8].size(), 4):
 		bullets[int(state[8][i])] = {"pos": Vector2(state[8][i + 1], state[8][i + 2]), "angle": state[8][i + 3]}
+	citizens = {}
+	for i in range(0, state[9].size(), 3):
+		citizens[int(state[9][i])] = {"pos": Vector2(state[9][i + 1], state[9][i + 2])}

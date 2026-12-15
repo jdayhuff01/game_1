@@ -27,6 +27,11 @@ Building a settlement claims every unowned hex within `CLAIM_RADIUS` of it. Ever
 owned hex gives its owner oil, wood, stone and cows: each of its values times 10,
 rounded up.
 
+## Citizens
+Each new settlement spawns a citizen who wanders the settlement's own land. Citizens are only
+for show: they can't be selected or hurt, and they vanish if the settlement is destroyed.
+Their numbers are in `scripts/constants/sprites/citizen.gd`.
+
 ## Zombies
 When night falls a group of zombies appears near each settlement, on land nobody owns, and
 more keep arriving until morning. They walk to the nearest settlement and attack it. At 0 HP the settlement and its land are lost.
