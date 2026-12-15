@@ -32,7 +32,7 @@ static func generate(map_seed: int) -> Array:
 	# One noise map for each value, in the same order as the Terrain enum.
 	var noises: Array[FastNoiseLite] = []
 	for i in 4:
-		noises.append(_make_noise(map_seed + 1 + i, 0.1))
+		noises.append(_make_noise(map_seed + 1 + i, 0.03))
 
 	var data := []
 	for y in MapSettings.SIZE.y:

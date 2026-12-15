@@ -5,5 +5,5 @@ const SIZE := 1.0  # length when drawn; 1 covers one whole side of a hex
 const HEIGHT := 0.25
 const THICKNESS := 0.12
 const HP := 100
-const COST := [0, 10, 20, 0]
+const COST := [0, 1, 1, 0]
 const BUILD_TIME := 5.0  # seconds

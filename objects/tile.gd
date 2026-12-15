@@ -25,7 +25,10 @@ func is_land() -> bool:
 func yields() -> PackedInt32Array:
 	var result := PackedInt32Array()
 	for value in values:
-		result.append(ceili(value * 10.0))
+		if value == max(values):
+			result.append(2)
+		else:
+			result.append(1)
 	return result
 
 

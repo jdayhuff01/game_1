@@ -90,12 +90,15 @@ func _start_match(ids: Array) -> void:
 	while true:
 		var values := WorldMap.generate(randi())
 		var map := WorldMap.new(values)
-		var middle := MapSettings.SIZE.y / 2
-		var left := map.nearest_land(Vector2i(6, middle))
-		var right := map.nearest_land(Vector2i(MapSettings.SIZE.x - 7, middle))
-		# Retry until the two players can reach each other on foot.
-		if not map.find_path(left, right).is_empty():
-			begin_match.rpc(values, [left, right], ids)
+		# The host starts in the top left corner and the other player opposite.
+		var inset := Vector2i.ONE * MapSettings.START_INSET
+		var corners := [inset, MapSettings.SIZE - Vector2i.ONE - inset]
+		var starts := corners.map(map.nearest_land)
+		# Retry if a corner is mostly sea, or the players can't reach each other on foot.
+		if Hex.distance(corners[0], starts[0]) <= MapSettings.START_MAX_DRIFT \
+				and Hex.distance(corners[1], starts[1]) <= MapSettings.START_MAX_DRIFT \
+				and not map.find_path(starts[0], starts[1]).is_empty():
+			begin_match.rpc(values, starts, ids)
 			return
 
 
