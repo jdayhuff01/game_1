@@ -7,6 +7,7 @@ extends Node
 ## and then sends everyone the new state. That keeps both screens in agreement.
 
 const SNAPSHOT_INTERVAL := 0.1  # seconds between state updates to the guest
+const ZOMBIES := -1  # stands in for a player number; every wall blocks zombies
 var map: WorldMap
 var players: Array[Player] = []  # people first (index 0 is the host), then NPCs
 var starts: Array  # starting cell of each player
@@ -18,6 +19,8 @@ var clock := 0.0  # seconds since the match started
 var turrets := {}  # id -> {owner, cell, time_left, reload}, where time_left 0 means finished
 var bullets := {}  # id -> {pos, angle, target}. The guest only gets pos and angle.
 var citizens := {}  # id -> {settlement, pos, goal, wait}. The guest only gets pos.
+
+var walls := {}  # id -> {owner, a, b, hp, time_left}; it stands on the edge between hexes a and b
 
 var _next_id := 1
 var _snapshot_timer := 0.0
@@ -85,6 +88,43 @@ func can_build_on(player: int, cell: Vector2i) -> bool:
 	return turret_at(cell) < 0
 
 
+## The id of the wall on the edge between two neighbouring hexes, or -1.
+func wall_at(a: Vector2i, b: Vector2i) -> int:
+	for id in walls:
+		var wall: Dictionary = walls[id]
+		if (wall.a == a and wall.b == b) or (wall.a == b and wall.b == a):
+			return id
+	return -1
+
+
+## Whether a player could put a wall between two hexes: neighbours, both land, at
+## least one of them theirs. Says nothing about whether they can pay for it.
+func can_build_wall(player: int, a: Vector2i, b: Vector2i) -> bool:
+	if not map.is_land(a) or not map.is_land(b) or Hex.distance(a, b) != 1:
+		return false
+	if map.tile_at(a).owner != player and map.tile_at(b).owner != player:
+		return false
+	return wall_at(a, b) < 0
+
+
+## Walls only get in the way once built, and never in their owner's way.
+func _wall_stops(wall: Dictionary, mover: int) -> bool:
+	return wall.time_left <= 0.0 and wall.owner != mover
+
+
+## The id of the wall that stops "mover" stepping from hex a to hex b, or -1.
+func _wall_blocking(a: Vector2i, b: Vector2i, mover: int) -> int:
+	if a == b:
+		return -1
+	var id := wall_at(a, b)
+	return id if id >= 0 and _wall_stops(walls[id], mover) else -1
+
+
+## Every edge "mover" can't cross, in the form WorldMap.find_path wants.
+func _edges_blocked_for(mover: int) -> Array:
+	return walls.values().filter(_wall_stops.bind(mover)).map(func(wall): return [wall.a, wall.b])
+
+
 ## The match starts in daytime, then swaps every PHASE_LENGTH seconds.
 func is_night() -> bool:
 	return int(clock / DayNightSettings.PHASE_LENGTH) % 2 == 1
@@ -124,13 +164,14 @@ func request_move(unit_ids: Array, target: Vector2i) -> void:
 		return
 	# A group gathers around the clicked hex, so they don't stack.
 	var goals := Hex.area(target, 2).filter(map.is_land)
+	var blocked := _edges_blocked_for(player)
 	var slot := 0
 	for id in unit_ids:
 		if not units.has(id) or units[id].owner != player:
 			continue
 		var goal: Vector2i = goals[slot % goals.size()]
 		var from := _walking_from(units[id].pos)
-		var path := map.find_path(from, goal)
+		var path := map.find_path(from, goal, blocked)
 		# An empty path to our own cell just means "stop in the middle of it".
 		if path.is_empty() and goal == from:
 			path = [goal]
@@ -192,6 +233,15 @@ func request_build_turret(cell: Vector2i) -> void:
 	turrets[_take_id()] = {"owner": player, "cell": cell, "time_left": Turret.TRAIN_TIME, "reload": 0.0}
 
 
+@rpc("any_peer", "call_local", "reliable")
+func request_build_wall(a: Vector2i, b: Vector2i) -> void:
+	var player := _sender_index()
+	if player < 0 or not can_build_wall(player, a, b) or not players[player].can_afford(Walls.COST):
+		return
+	players[player].pay(Walls.COST)
+	walls[_take_id()] = {"owner": player, "a": a, "b": b, "hp": float(Walls.HP), "time_left": Walls.BUILD_TIME}
+
+
 func _sender_index() -> int:
 	return _index_of_peer(multiplayer.get_remote_sender_id())
 
@@ -202,6 +252,7 @@ func _physics_process(delta: float) -> void:
 	if map == null or not multiplayer.is_server():
 		return
 	clock += delta
+	_run_walls(delta)
 	_move_units(delta)
 	_spawn_zombies(delta)
 	_run_zombies(delta)
@@ -224,9 +275,36 @@ func _move_units(delta: float) -> void:
 			continue
 		var step: float = Units.TYPES[unit.type].SPEED * delta
 		var goal := Hex.center(unit.path[0])
-		unit.pos = unit.pos.move_toward(goal, step)
+		var next: Vector2 = unit.pos.move_toward(goal, step)
+		var here := Hex.cell_at(unit.pos)
+		if _wall_blocking(here, Hex.cell_at(next), unit.owner) >= 0:
+			# Cutting across from off-centre can clip a wall: go to the middle first.
+			# Otherwise the wall is in the way, so find another route (or stop).
+			if not _step_back_to_middle(unit, here, unit.owner):
+				unit.path = map.find_path(here, unit.path[-1], _edges_blocked_for(unit.owner))
+			continue
+		unit.pos = next
 		if unit.pos == goal:
 			unit.path.remove_at(0)
+
+
+## For a unit or zombie that has run into a wall while between hex middles. It may
+## only have clipped a corner; if so, going to the middle of its hex first gets it
+## past. Says no when the wall really is between it and where it's heading.
+func _step_back_to_middle(mover: Dictionary, here: Vector2i, owner: int) -> bool:
+	if mover.pos == Hex.center(here) or mover.path[0] == here \
+			or _wall_blocking(here, mover.path[0], owner) >= 0:
+		return false
+	mover.path.push_front(here)
+	return true
+
+
+func _run_walls(delta: float) -> void:
+	for wall in walls.values():
+		if wall.time_left > 0.0:
+			wall.time_left = maxf(wall.time_left - delta, 0.0)
+			if wall.time_left <= 0.0:
+				_retarget_zombies()  # their routes may now be blocked
 
 
 func _fight(delta: float) -> void:
@@ -344,18 +422,20 @@ func _retarget_zombies() -> void:
 		zombie.target = -1
 
 
-## Heads for the nearest settlement that can be walked to.
+## Heads for the nearest settlement that can be walked to. If walls shut off every
+## one, heads for the nearest anyway and breaks through.
 func _choose_target(zombie: Dictionary) -> void:
 	var from := _walking_from(zombie.pos)
 	var ids := settlements.keys()
 	ids.sort_custom(func(a, b):
 		return Hex.distance(from, settlements[a].cell) < Hex.distance(from, settlements[b].cell))
-	for id in ids:
-		var path := map.find_path(from, settlements[id].cell)
-		if not path.is_empty() or from == settlements[id].cell:
-			zombie.target = id
-			zombie.path = path
-			return
+	for blocked in [_edges_blocked_for(ZOMBIES), []]:
+		for id in ids:
+			var path := map.find_path(from, settlements[id].cell, blocked)
+			if not path.is_empty() or from == settlements[id].cell:
+				zombie.target = id
+				zombie.path = path
+				return
 	zombie.target = -2  # nowhere to go until the settlements change
 	zombie.path = []
 
@@ -367,15 +447,30 @@ func _run_zombies(delta: float) -> void:
 		if not settlements.has(zombie.target):
 			continue
 		var settlement: Dictionary = settlements[zombie.target]
-		if zombie.pos.distance_to(Hex.center(settlement.cell)) <= Zombie.ATTACK_RANGE:
+		var here := Hex.cell_at(zombie.pos)
+		if zombie.pos.distance_to(Hex.center(settlement.cell)) <= Zombie.ATTACK_RANGE \
+				and _wall_blocking(here, settlement.cell, ZOMBIES) < 0:
 			settlement.hp -= Zombie.DAMAGE * delta
 			if settlement.hp <= 0.0:
 				_destroy_settlement(zombie.target)
 		elif not zombie.path.is_empty():
 			var goal := Hex.center(zombie.path[0])
-			zombie.pos = zombie.pos.move_toward(goal, Zombie.SPEED * delta)
+			var next: Vector2 = zombie.pos.move_toward(goal, Zombie.SPEED * delta)
+			var wall_id := _wall_blocking(here, Hex.cell_at(next), ZOMBIES)
+			if wall_id >= 0:
+				if not _step_back_to_middle(zombie, here, ZOMBIES):
+					_damage_wall(wall_id, Zombie.DAMAGE * delta)
+				continue
+			zombie.pos = next
 			if zombie.pos == goal:
 				zombie.path.remove_at(0)
+
+
+func _damage_wall(id: int, damage: float) -> void:
+	walls[id].hp -= damage
+	if walls[id].hp <= 0.0:
+		walls.erase(id)
+		_retarget_zombies()
 
 
 ## The owner loses the settlement and the land around it.
@@ -493,7 +588,7 @@ func _pack_state() -> PackedByteArray:
 	var packed_citizens := PackedFloat32Array()  # id, x, y, and so on
 	for id in citizens:
 		packed_citizens.append_array([id, citizens[id].pos.x, citizens[id].pos.y])
-	var state := [units, settlements, resources, owners, time_to_collect, clock, turrets, packed_zombies, packed_bullets, packed_citizens]
+	var state := [units, settlements, resources, owners, time_to_collect, clock, turrets, packed_zombies, packed_bullets, packed_citizens, walls]
 	return var_to_bytes(state).compress(FileAccess.COMPRESSION_GZIP)
 
 
@@ -509,6 +604,7 @@ func receive_state(packed: PackedByteArray) -> void:
 	time_to_collect = state[4]
 	clock = state[5]
 	turrets = state[6]
+	walls = state[10]
 	zombies = {}
 	for i in range(0, state[7].size(), 4):
 		zombies[int(state[7][i])] = {"pos": Vector2(state[7][i + 1], state[7][i + 2]), "hp": state[7][i + 3]}

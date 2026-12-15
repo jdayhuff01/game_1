@@ -19,6 +19,10 @@ Hex tiles on a 3D ground, with 2D pixel sprites standing on them.
 | Right click your settler | Build menu: settlement |
 | Right click an empty hex you own | Build menu: turret |
 | 1 / 2 | Selected settlement trains a warrior / settler |
+| Build walls button, bottom right | Enter build mode |
+| Build mode: left click or drag along hex sides | Plan walls (click a planned one to remove it) |
+| Build mode: Build button or Enter | Build the planned walls |
+| Build mode: Done, Esc or right click | Leave build mode |
 | Hold the scroll wheel down and drag | Move the camera |
 | Mouse wheel | Zoom |
 
@@ -43,6 +47,13 @@ A turret costs 20 oil, 50 wood and 50 stone and takes 30 seconds to build, on a 
 that has no settlement or turret. Once built it shoots the nearest zombie in range, one bullet
 a second. Turrets cannot be damaged yet. Its numbers are in
 `scripts/constants/buildables/defense/turret.gd`.
+
+## Walls
+A wall costs 10 wood and 20 stone and takes 5 seconds to build. Press **Build walls**, pick as many
+hex sides as you like, then press **Build**. At least one of the two hexes touching that side must be yours.
+Your own units walk through your walls; zombies and the other player's units can't. Zombies go
+around if they can, and break through if walls shut off every settlement. Its numbers are in
+`scripts/constants/buildables/defense/walls.gd`.
 
 ## Day and night
 A match starts in daytime and swaps between day and night every 5 minutes. The top right

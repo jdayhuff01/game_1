@@ -87,13 +87,24 @@ func nearest_land(target: Vector2i) -> Vector2i:
 
 
 ## Returns the cells to walk through, not including the starting cell.
-## Empty if there is no way to get there.
-func find_path(from: Vector2i, to: Vector2i) -> Array[Vector2i]:
+## Empty if there is no way to get there. "blocked" lists pairs of neighbouring
+## cells, [a, b], that can't be stepped between.
+func find_path(from: Vector2i, to: Vector2i, blocked: Array = []) -> Array[Vector2i]:
 	var path: Array[Vector2i] = []
 	if not is_land(from) or not is_land(to):
 		return path
+	# Cut those links just for this search, then put them back.
+	var cut := []
+	for pair in blocked:
+		var a := _point_id(pair[0])
+		var b := _point_id(pair[1])
+		if astar.has_point(a) and astar.has_point(b) and astar.are_points_connected(a, b):
+			astar.disconnect_points(a, b)
+			cut.append([a, b])
 	for id in astar.get_id_path(_point_id(from), _point_id(to)):
 		path.append(Vector2i(id % MapSettings.SIZE.x, id / MapSettings.SIZE.x))
+	for link in cut:
+		astar.connect_points(link[0], link[1])
 	if not path.is_empty():
 		path.remove_at(0)
 	return path

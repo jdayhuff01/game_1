@@ -10,6 +10,7 @@ const CAMERA_TILT := 50.0  # degrees looking down; 90 would be straight down
 const ZOOM_MIN := 6.0
 const ZOOM_MAX := 24.0
 const TOP_BAR_HEIGHT := 48.0  # pixels
+const BOTTOM_BAR_HEIGHT := 56.0
 
 var game: Game
 var selected_units: Array = []
@@ -40,6 +41,15 @@ var _zombie_nodes := {}  # zombie id -> Sprite3D
 var _bullet_nodes := {}  # bullet id -> Sprite3D
 var _citizen_nodes := {}  # citizen id -> Sprite3D
 var _textures := {}
+var _wall_nodes := {}  # wall id -> {root, material}
+var _wall_preview := MeshInstance3D.new()  # the side of a hex the mouse would pick
+var _build_mode := false  # picking sides to put walls on
+var _planned: Array = []  # the picked sides, each [a, b]: the hexes either side
+var _planned_nodes := Node3D.new()  # the yellow blocks showing them
+var _painting = null  # while the left button is down in build mode: adding or removing
+var _mode_button := Button.new()
+var _confirm_button := Button.new()
+var _build_hint := Label.new()
 
 
 func _ready() -> void:
@@ -49,6 +59,7 @@ func _ready() -> void:
 		_textures[type] = load(Units.TYPES[type].SPRITE)
 	_textures["settlement"] = load(Settlement.SPRITE)
 	_textures["turret"] = load(Turret.SPRITE)
+	_textures["wall"] = load(Walls.SPRITE)
 	_textures["zombie"] = load(Zombie.SPRITE)
 	_textures["citizen"] = load(Citizen.SPRITE_PATH)
 	_textures["bullet"] = load(Bullet.SPRITE)
@@ -67,6 +78,11 @@ func _ready() -> void:
 	_hover.mesh = _outline_mesh([game.starts[0]], Color(1, 1, 1, 0.6), 0.04)
 	add_child(_hover)
 	add_child(_selected_outline)
+	_wall_preview.mesh = _wall_box(Walls.HEIGHT, Walls.THICKNESS)
+	_wall_preview.material_override = _flat_material(Color(1, 1, 1, 0.5))
+	_wall_preview.visible = false
+	add_child(_wall_preview)
+	add_child(_planned_nodes)
 
 	var layer := CanvasLayer.new()
 	# Added first, so the health bars and menus are drawn over it and stay bright.
@@ -84,6 +100,7 @@ func _ready() -> void:
 	panel.add_child(_info)
 	layer.add_child(panel)
 	_build_top_bar(layer)
+	_build_bottom_bar(layer)
 	_build_build_menu(layer)
 	add_child(layer)
 
@@ -155,6 +172,141 @@ func _build_top_bar(layer: CanvasLayer) -> void:
 	clock.add_child(_phase_icon)
 	_phase_timer.add_theme_font_size_override("font_size", 20)
 	clock.add_child(_phase_timer)
+
+
+## The bar along the bottom, with the button for build mode in its right corner.
+func _build_bottom_bar(layer: CanvasLayer) -> void:
+	var bar := PanelContainer.new()
+	bar.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
+	bar.grow_vertical = Control.GROW_DIRECTION_BEGIN  # upwards from the bottom edge
+	bar.custom_minimum_size.y = BOTTOM_BAR_HEIGHT
+	bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var background := StyleBoxFlat.new()
+	background.bg_color = Color("1b2430")
+	background.border_color = Color("5a4a2f")
+	background.border_width_top = 3
+	background.content_margin_left = 12
+	background.content_margin_right = 12
+	background.content_margin_top = 8
+	background.content_margin_bottom = 8
+	bar.add_theme_stylebox_override("panel", background)
+	layer.add_child(bar)
+
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 12)
+	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	bar.add_child(row)
+
+	_build_hint.add_theme_font_size_override("font_size", 18)
+	_build_hint.size_flags_horizontal = Control.SIZE_EXPAND_FILL  # pushes the buttons right
+	row.add_child(_build_hint)
+	for button in [_confirm_button, _mode_button]:
+		button.add_theme_font_size_override("font_size", 18)
+		button.custom_minimum_size.x = 150
+		button.focus_mode = Control.FOCUS_NONE  # so it never swallows key presses
+		row.add_child(button)
+	_confirm_button.pressed.connect(_confirm_walls)
+	_mode_button.pressed.connect(func(): _set_build_mode(not _build_mode))
+	_set_build_mode(false)
+
+
+# --- Build mode ---------------------------------------------------------------
+
+func _set_build_mode(on: bool) -> void:
+	_build_mode = on
+	_mode_button.text = "Done" if on else "Build walls"
+	_confirm_button.visible = on
+	_planned = []
+	_painting = null
+	_redraw_planned()
+	if on:
+		_build_menu.hide()
+		menu_settler = -1
+		selected_cell = null
+		selected_units = []
+		selected_settlement = -1
+		_drag_start = null
+
+
+## The side of a hex closest to a point on the screen, as [a, b]: the two hexes
+## that share it, always in the same order so a side only has one name.
+func _side_under(screen: Vector2) -> Array:
+	var ground := _ground_under(screen)
+	var cell := Hex.cell_at(ground)
+	var sides := Hex.neighbors(cell)
+	sides.sort_custom(func(a, b):
+		return ground.distance_squared_to(Hex.center(a)) < ground.distance_squared_to(Hex.center(b)))
+	var side := [cell, sides[0]]
+	side.sort()
+	return side
+
+
+## Adds or removes the side under the mouse from the plan.
+func _paint(screen: Vector2) -> void:
+	var side := _side_under(screen)
+	if _painting and not _planned.has(side) and game.can_build_wall(game.my_index(), side[0], side[1]):
+		_planned.append(side)
+		_redraw_planned()
+	elif not _painting and _planned.has(side):
+		_planned.erase(side)
+		_redraw_planned()
+
+
+func _redraw_planned() -> void:
+	for node in _planned_nodes.get_children():
+		node.queue_free()
+	for side in _planned:
+		var block := MeshInstance3D.new()
+		block.mesh = _wall_box(Walls.HEIGHT, Walls.THICKNESS)
+		block.material_override = _flat_material(Color(1.0, 0.85, 0.2, 0.75))
+		_planned_nodes.add_child(block)
+		_place_on_edge(block, side[0], side[1], Walls.HEIGHT / 2.0)
+
+
+func _plan_cost() -> Array:
+	return Walls.COST.map(func(amount): return amount * _planned.size())
+
+
+func _confirm_walls() -> void:
+	if _planned.is_empty() or not game.players[game.my_index()].can_afford(_plan_cost()):
+		return
+	for side in _planned:
+		game.request_build_wall.rpc_id(1, side[0], side[1])
+	_planned = []
+	_redraw_planned()
+
+
+## Keeps the bottom bar and the highlight under the mouse up to date.
+func _update_build_mode() -> void:
+	var mouse := get_viewport().get_mouse_position()
+	_wall_preview.visible = false
+	if not _build_mode:
+		_build_hint.text = ""
+		return
+	var me := game.my_index()
+	# Drop sides that have been built on or lost since they were picked.
+	var still := _planned.filter(func(side): return game.can_build_wall(me, side[0], side[1]))
+	if still.size() != _planned.size():
+		_planned = still
+		_redraw_planned()
+	if not _over_bar(mouse):
+		var side := _side_under(mouse)
+		if game.can_build_wall(me, side[0], side[1]):
+			_wall_preview.visible = true
+			_place_on_edge(_wall_preview, side[0], side[1], Walls.HEIGHT / 2.0)
+	var affordable := game.players[me].can_afford(_plan_cost())
+	if _planned.is_empty():
+		_build_hint.text = "Click or drag along hex sides to plan walls (%s each)" % _amount_text(Walls.COST)
+	else:
+		_build_hint.text = "%d walls: %s%s" % [_planned.size(), _amount_text(_plan_cost()),
+				"" if affordable else "  (not enough resources)"]
+	_confirm_button.text = "Build (%d)" % _planned.size()
+	_confirm_button.disabled = _planned.is_empty() or not affordable
+
+
+## Whether a point on the screen is on the top or bottom bar rather than the map.
+func _over_bar(screen: Vector2) -> bool:
+	return screen.y < TOP_BAR_HEIGHT or screen.y > get_viewport().get_visible_rect().size.y - BOTTOM_BAR_HEIGHT
 
 
 # --- Building the world (once, at the start) ---------------------------------
@@ -265,10 +417,12 @@ func _process(delta: float) -> void:
 		selected_settlement = -1
 	_update_settlements()
 	_update_turrets()
+	_update_walls()
 	_update_zombies(delta)
 	_update_citizens(delta)
 	_update_bullets(delta)
 	_update_build_choice()
+	_update_build_mode()
 	_update_units(delta)
 	var hovered := _cell_under(get_viewport().get_mouse_position())
 	_hover.visible = game.map.in_bounds(hovered)
@@ -303,6 +457,52 @@ func _update_turrets() -> void:
 			_turret_nodes[id] = {"root": root, "sprite": sprite}
 		# Dark until it has finished being built.
 		_turret_nodes[id].sprite.modulate = Color(1, 1, 1) if turret.time_left <= 0.0 else Color(0.4, 0.4, 0.4)
+
+
+## A block as long as one side of a hex, lying along the x axis.
+func _wall_box(height: float, thickness: float) -> BoxMesh:
+	var box := BoxMesh.new()
+	box.size = Vector3(Hex.RADIUS * Walls.SIZE, height, thickness)
+	return box
+
+
+## Moves a block onto the edge between two hexes and turns it to lie along it.
+## Turning it in code means one texture does for all six sides.
+func _place_on_edge(node: Node3D, a: Vector2i, b: Vector2i, height: float) -> void:
+	node.position = _to_3d((Hex.center(a) + Hex.center(b)) / 2.0, height)
+	# The edge is at right angles to the line joining the two middles.
+	node.rotation.y = -((Hex.center(b) - Hex.center(a)).angle() + PI / 2.0)
+
+
+func _update_walls() -> void:
+	for id in _wall_nodes.keys():
+		if not game.walls.has(id):
+			_wall_nodes[id].root.queue_free()
+			_wall_nodes.erase(id)
+	for id in game.walls:
+		var wall: Dictionary = game.walls[id]
+		if not _wall_nodes.has(id):
+			var root := Node3D.new()
+			add_child(root)
+			var material := _flat_material(Color.WHITE)
+			material.albedo_texture = _textures["wall"]
+			material.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST
+			material.uv1_triplanar = true  # repeat the bricks instead of stretching them
+			material.uv1_scale = Vector3.ONE * 4.0
+			var body := MeshInstance3D.new()
+			body.mesh = _wall_box(Walls.HEIGHT, Walls.THICKNESS)
+			body.material_override = material
+			root.add_child(body)
+			# A stripe of the owner's colour along the top.
+			var cap := MeshInstance3D.new()
+			cap.mesh = _wall_box(0.04, Walls.THICKNESS * 0.6)
+			cap.material_override = _flat_material(game.players[wall.owner].color)
+			cap.position.y = Walls.HEIGHT / 2.0 + 0.02
+			root.add_child(cap)
+			_place_on_edge(root, wall.a, wall.b, Walls.HEIGHT / 2.0)
+			_wall_nodes[id] = {"root": root, "material": material}
+		# Dark until it has finished being built.
+		_wall_nodes[id].material.albedo_color = Color.WHITE if wall.time_left <= 0.0 else Color(0.4, 0.4, 0.4)
 
 
 func _update_zombies(delta: float) -> void:
@@ -555,10 +755,17 @@ func _screen_radius(pos: Vector2) -> float:
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
 		var mouse: Vector2 = event.position
-		# Clicks on the top bar must not reach the map hidden behind it.
-		if event.pressed and mouse.y < TOP_BAR_HEIGHT:
+		# Clicks on the bars must not reach the map hidden behind them.
+		if event.pressed and _over_bar(mouse):
 			return
-		if event.button_index == MOUSE_BUTTON_LEFT:
+		if _build_mode and event.button_index == MOUSE_BUTTON_LEFT:
+			# Whether this drag adds or removes is set by the side it starts on.
+			_painting = not _planned.has(_side_under(mouse)) if event.pressed else null
+			if event.pressed:
+				_paint(mouse)
+		elif _build_mode and event.button_index == MOUSE_BUTTON_RIGHT and event.pressed:
+			_set_build_mode(false)
+		elif event.button_index == MOUSE_BUTTON_LEFT:
 			if event.pressed:
 				# If the menu was open, this click only closes it. (The menu's choice is
 				# forgotten at the end of the frame, so it is still set here.)
@@ -576,8 +783,20 @@ func _unhandled_input(event: InputEvent) -> void:
 	elif event is InputEventMouseMotion and event.button_mask & MOUSE_BUTTON_MASK_MIDDLE:
 		# The scroll wheel is being held down as the mouse moves.
 		_drag_camera(event.position - event.relative, event.position)
+	elif event is InputEventMouseMotion and _build_mode and _painting != null \
+			and event.button_mask & MOUSE_BUTTON_MASK_LEFT and not _over_bar(event.position):
+		# While dragging, only take a side the mouse is really on, not one it is
+		# merely nearest to while crossing the middle of a hex.
+		var side := _side_under(event.position)
+		var middle := (Hex.center(side[0]) + Hex.center(side[1])) / 2.0
+		if _ground_under(event.position).distance_to(middle) < 0.25:
+			_paint(event.position)
 	elif event is InputEventKey and event.pressed and not event.echo:
-		if event.keycode == KEY_ESCAPE:
+		if event.keycode == KEY_ESCAPE and _build_mode:
+			_set_build_mode(false)
+		elif event.keycode == KEY_ENTER and _build_mode:
+			_confirm_walls()
+		elif event.keycode == KEY_ESCAPE:
 			selected_units = []
 			selected_settlement = -1
 		elif event.keycode == KEY_1 and selected_settlement >= 0:
@@ -635,7 +854,7 @@ func _update_info() -> void:
 	var lines := []
 	var mouse := get_viewport().get_mouse_position()
 	var hovered := _cell_under(mouse)
-	if mouse.y > TOP_BAR_HEIGHT and game.map.in_bounds(hovered):
+	if not _over_bar(mouse) and game.map.in_bounds(hovered):
 		var tile := game.map.tile_at(hovered)
 		var owner_name := "nobody"
 		if tile.owner != Tile.NO_OWNER:
@@ -690,6 +909,8 @@ func _draw_overlay() -> void:
 		_draw_health(zombie.pos, zombie.hp / Zombie.HP)
 	for settlement in game.settlements.values():
 		_draw_health(Hex.center(settlement.cell), settlement.hp / Settlement.HP)
+	for wall in game.walls.values():
+		_draw_health((Hex.center(wall.a) + Hex.center(wall.b)) / 2.0, wall.hp / Walls.HP)
 
 	if _drag_start != null:
 		var mouse := get_viewport().get_mouse_position()
