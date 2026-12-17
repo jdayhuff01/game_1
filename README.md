@@ -28,13 +28,15 @@ Hex tiles on a 3D ground, with 2D pixel sprites standing on them.
 | Build mode: Build button or Enter | Build the planned walls |
 | Build mode: Done, Esc or right click | Leave build mode |
 | Hold the scroll wheel down and drag | Move the camera |
-| Mouse wheel | Zoom |
+| Two fingers on a track pad, or the arrow keys | Move the camera |
+| Mouse wheel, pinching, or Ctrl and scroll | Zoom |
 
 ## Resources and citizens
 Building a settlement claims every unowned hex within `CLAIM_RADIUS` of it and brings 3 citizens.
 Each citizen picks a hex to work, at most 2 to a hex, favouring whatever you are shortest of. A hex
-makes only its terrain's resource: forest gives wood, mountain stone and plains cows (8 per worker),
-and desert oil (6). Land with nobody working it gives nothing. Players hold only gold, and you start
+makes only its terrain's resource: forest gives wood, mountain stone and plains cows,
+and desert oil. How many a worker makes depends on the hex: each has its own number from 1 to 12, shown faintly
+on the hex. Land with nobody working it gives nothing. Players hold only gold, and you start
 with 150.
 
 **Tax** (0 to 60%, starting at 20%, slider at the bottom left) slows work down: each 1% of tax is 1%
@@ -46,7 +48,7 @@ pushing tax too high earns less, not more.
 production no longer covers needs, so a well stocked country can carry a high tax for a while.
 
 **Work buildings.** Once stores are full, citizens save up and put up mines, lumber camps, quarries
-and farms by themselves. A worker on one makes 12, so richer land can bear more tax.
+and farms by themselves. A building doubles what a worker makes on that hex, so richer land can bear more tax.
 
 One market sets a price for each resource, shown in the Economy panel. What is made less than it is wanted
 gets dearer. Prices start at 1, move a fifth of the way to their target each payout and stay
@@ -75,12 +77,21 @@ A match has four countries. The computer runs any that a person doesn't: a merch
 trade), a warlord (higher tax, more warriors, shuts out the leader) and a settler (expands). Their
 numbers are in `scripts/constants/cpu.gd`.
 
-Citizens use what they made, then buy what they lack. A rival sells at the market price plus your
-tariff, and the outside world always buys at 90% of the price and sells at 115%. Each rival has a
-tariff slider (0 to 50%) and an embargo box in the Economy panel. At 0% your citizens buy all
-they can from that rival, at 25% only half of what they lack, and at 50% nothing, so a middle
-tariff collects the most. You collect what your citizens pay. An embargo by either side stops trade
-both ways.
+Citizens use what they made, then buy what they lack from rivals. A rival sells at the market price
+plus your tariff. Each rival has a tariff slider (0 to 50%) and an embargo box in the Economy panel.
+At 0% your citizens buy all they can from that rival, at 25% only half of what they lack, and at 50%
+nothing, so a middle tariff collects the most. You collect what your citizens pay. An embargo by
+either side stops trade both ways. When its stores run out, its citizens buy the rest
+from the outside world at 2 times the market price, if they can pay. The outside world never buys,
+and gold paid to it leaves the game.
+
+## The gold mine
+A neutral gold mine stands in the middle of the map. Nobody can attack it. Its miners each mine 20
+gold a payout and need what citizens need; the mine also buys goods to train more miners (8% more
+each payout while all are fed). After the countries have traded with each other, the mine buys what
+is left over at the market price, with the gold it mined. That is the only way gold enters the game,
+so it is where a surplus turns into money. If it can't buy enough to feed its miners they leave.
+Its numbers are in `scripts/constants/mine.gd`. Settlements can't be founded within 3 hexes of it.
 
 The map size, starting corners and size of each patch of terrain (`BIOME_SIZE`) are in `scripts/constants/world_map.gd`.
 

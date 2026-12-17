@@ -19,6 +19,12 @@ const SPRITES := {
 		"....bccBBccb....", "....bccBBccb....", "................", ".y.y.y.y.y.y.y..",
 		".y.y.y.y.y.y.y..", "BBBBBBBBBBBBBBBB", ".y.y.y.y.y.y.y..", "BBBBBBBBBBBBBBBB",
 	],
+	"buildables/gold_mine": [
+		"................", ".......ss.......", "......ssSs......", ".....sssSss.....",
+		"....sssssSsss...", "...sssbbbbbssss.", "..sssbkkkkkbsss.", "..ssbkkkkkkkbss.",
+		".sssbkkkkkkkbsss", ".sssbkkkyykkbsss", "sssSbkkyyykkbSss", "ssSSbbbbbbbbSSss",
+		"sSSsssssssssSSss", "..y.yy....y.y...", ".yyyyyy..yyyyyy.", "................",
+	],
 	"buildables/lumber_camp": [
 		"................", "................", "........ii......", ".......iii......",
 		"......ib........", ".....b..........", "....b...........", "................",

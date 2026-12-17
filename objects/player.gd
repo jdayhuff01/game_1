@@ -6,10 +6,13 @@ var peer_id: int  # which computer they play on; 0 means an NPC
 var color: Color
 var happiness := Citizen.HAPPINESS_START  # how their citizens feel, 0 to 100
 var gold := Economy.STARTING_GOLD
+var income := 0.0  # gold their tax and tariffs brought in at the last payout
+var sales := 0.0  # what their citizens sold at the last payout, in gold
+var spending := 0.0  # and what they bought
 var tax := Economy.TAX_START  # share of their citizens' production, 0 to TAX_MAX
 var needs_met := 1.0  # the share of their needs citizens could afford last payout
 var reserves := PackedFloat32Array([0, 0, 0, 0])  # what their citizens have stored
-var savings := 0.0  # gold's worth their citizens can put into work buildings
+var savings := Economy.STARTING_SAVINGS  # gold's worth their citizens can put into work buildings
 # What they charge on goods bought from each player, or Economy.EMBARGO.
 var tariffs := PackedFloat32Array([0, 0, 0, 0])
 

@@ -9,7 +9,8 @@ extends Node
 const SNAPSHOT_INTERVAL := 0.1  # seconds between state updates to the guest
 const ZOMBIES := -1  # stands in for a player number; every wall blocks zombies
 const NO_JOB := Vector2i(-1, -1)
-const OUTSIDE := -1  # stands in for a player number: the outside world, in trades
+const MINE := -2  # stands in for a player number: the gold mine, in trades
+const WORLD := -1  # likewise the outside world
 var map: WorldMap
 var players: Array[Player] = []  # people first (index 0 is the host), then NPCs
 var starts: Array  # starting cell of each player
@@ -32,10 +33,16 @@ var prices := PackedFloat32Array([Economy.BASE_PRICE, Economy.BASE_PRICE, Econom
 var buildings := {}  # cell -> true: the hexes with a work building
 
 ## What changed hands at the last payout, as [seller, buyer, resource, amount]
-## (OUTSIDE for the world), and how many payouts there have been. Both are sent to guests.
+## (MINE for the gold mine, WORLD for the outside world), and how many payouts there have been. Both are sent to guests.
 var last_trades: Array = []
 var payouts := 0
 var _flows: Array = []  # filled in by run_market()
+var _mine_deal := {}  # what the gold mine bought at the last run_market(): bought, spent
+
+## The gold mine: {cell, miners, gold, stock, fed, carry}. "stock" is goods it has
+## bought towards its next miners, "fed" how much of its upkeep it got last payout
+## (0 to 1) and "carry" the part of a miner it has grown or lost so far.
+var mine := {}
 
 var cpus: Array[CpuPlayer] = []  # host only: the countries the computer runs
 
@@ -56,6 +63,8 @@ var _spawn_progress := 0.0  # builds up at SPAWN_RATE; each whole 1 is a zombie
 func setup(tile_values: Array, start_cells: Array, ids: Array) -> void:
 	map = WorldMap.new(tile_values)
 	starts = start_cells
+	mine = {"cell": map.nearest_land(WorldMapSettings.SIZE / 2), "miners": GoldMine.START_MINERS,
+			"gold": GoldMine.START_GOLD, "stock": PackedFloat32Array([0, 0, 0, 0]), "fed": 1.0, "carry": 0.0}
 	for i in ids.size():
 		players.append(Player.new(ids[i], PlayerSettings.COLORS[i]))
 		if ids[i] == 0:
@@ -88,7 +97,7 @@ func _index_of_peer(peer_id: int) -> int:
 
 
 func can_found_settlement(cell: Vector2i) -> bool:
-	if not map.is_land(cell):
+	if not map.is_land(cell) or Hex.distance(mine.cell, cell) < GoldMine.CLEARANCE:
 		return false
 	for settlement in settlements.values():
 		if Hex.distance(settlement.cell, cell) < Settlement.MIN_DISTANCE:
@@ -107,7 +116,7 @@ func turret_at(cell: Vector2i) -> int:
 ## Whether a player could put a building on this hex: it has to be theirs and empty.
 ## Says nothing about whether they can pay for it.
 func can_build_on(player: int, cell: Vector2i) -> bool:
-	if not map.in_bounds(cell) or not map.is_land(cell) or map.tile_at(cell).owner != player:
+	if not map.in_bounds(cell) or not map.is_land(cell) or map.tile_at(cell).owner != player or cell == mine.cell:
 		return false
 	for settlement in settlements.values():
 		if settlement.cell == cell:
@@ -165,7 +174,7 @@ func time_left_in_phase() -> float:
 ## What a player's workers make each payout, after tax has slowed them down.
 func production_of(player: int) -> PackedFloat32Array:
 	var total := PackedFloat32Array()
-	total.resize(Citizen.OUTPUT.size())  # all zeros
+	total.resize(ResourceTypes.NAMES.size())  # all zeros
 	for citizen in citizens.values():
 		if citizen.job == NO_JOB or not settlements.has(citizen.settlement) \
 				or settlements[citizen.settlement].owner != player:
@@ -212,13 +221,13 @@ func value_of(amounts: PackedFloat32Array) -> float:
 	return value
 
 
-## Gold a player's tax and tariffs bring in at the next payout, as things stand.
+## Gold a player's tax and tariffs bring in from a payout's account.
 func gold_income(player: int, account: Dictionary) -> float:
 	return maxf(account.earned - account.cost, 0.0) * players[player].tax + account.duties
 
 
 ## How much of each resource "seller" sent to "buyer" at the last payout. Either
-## can be OUTSIDE.
+## can be MINE (the gold mine, which only buys).
 func traded_last_payout(seller: int, buyer: int) -> PackedFloat32Array:
 	var total := PackedFloat32Array([0, 0, 0, 0])
 	for flow in last_trades:
@@ -238,10 +247,12 @@ func rival_share(rate: float) -> float:
 
 ## Works out who buys what from whom this payout, without changing anything.
 ## Citizens use what they made first. Then they buy what they lack from rivals,
-## lowest tariff first, as far as rival_share() allows, and the rest from the
-## outside world. Returns one account per player: "earned" and "cost" are
-## in gold, "duties" is the tariffs in that cost, and "bought" and "sold" are the
-## amounts traded with rivals.
+## lowest tariff first, as far as rival_share() allows. Whatever is left over goes to the gold mine, as far as it
+## wants it and has gold to pay. Returns one account per player: "earned" and
+## "cost" are in gold ("own" is the part of both that citizens made and used themselves), "purchases" the part of the cost spent on rivals' goods,
+## "duties" the tariffs in that, "bought" and "sold" the amounts traded with
+## rivals, "to_mine" the amounts sold to the mine and "imported" those bought from
+## the outside world, which citizens only turn to once their stores run out.
 func run_market() -> Array:
 	_flows = []
 	var accounts := []
@@ -259,8 +270,10 @@ func run_market() -> Array:
 			extra.append(made[i] - own[i])
 		lacking.append(short)
 		spare.append(extra)
-		accounts.append({"earned": value_of(own), "cost": value_of(own), "duties": 0.0,
-				"bought": PackedFloat32Array([0, 0, 0, 0]), "sold": PackedFloat32Array([0, 0, 0, 0])})
+		accounts.append({"own": value_of(own), "earned": value_of(own), "cost": value_of(own), "duties": 0.0, "purchases": 0.0,
+				"bought": PackedFloat32Array([0, 0, 0, 0]), "sold": PackedFloat32Array([0, 0, 0, 0]),
+				"to_mine": PackedFloat32Array([0, 0, 0, 0]),
+				"imported": PackedFloat32Array([0, 0, 0, 0])})
 
 	var shortage := lacking.duplicate(true)  # as it was before any trade
 	# The tariffs low enough for anyone to buy at, cheapest first.
@@ -305,19 +318,100 @@ func run_market() -> Array:
 				accounts[buyer].bought[i] += amount
 				accounts[seller].sold[i] += amount
 				accounts[buyer].cost += amount * prices[i] * (1.0 + rate)
+				accounts[buyer].purchases += amount * prices[i] * (1.0 + rate)
 				accounts[buyer].duties += amount * prices[i] * rate
 				accounts[seller].earned += amount * prices[i]
 				if amount > 0.0:
 					_flows.append([seller, buyer, i, amount])
-		# Whatever is left over is traded with the outside world.
+	# Last, the gold mine buys some of what is left, up to what it wants and can pay for.
+	var wanted := mine_demand()
+	var gold_left: float = mine.gold
+	var from_mine := PackedFloat32Array([0, 0, 0, 0])
+	for i in prices.size():
+		var on_offer := 0.0
 		for player in players.size():
-			accounts[player].cost += lacking[player][i] * prices[i] * Economy.WORLD_SELL
-			accounts[player].earned += spare[player][i] * prices[i] * Economy.WORLD_BUY
-			if lacking[player][i] > 0.0:
-				_flows.append([OUTSIDE, player, i, lacking[player][i]])
-			if spare[player][i] > 0.0:
-				_flows.append([player, OUTSIDE, i, spare[player][i]])
+			on_offer += spare[player][i]
+		var amount := minf(minf(wanted.upkeep[i] + wanted.growth[i], on_offer), gold_left / prices[i])
+		if amount <= 0.0:
+			continue
+		for player in players.size():
+			var part: float = amount * spare[player][i] / on_offer
+			if part > 0.0:
+				accounts[player].earned += part * prices[i]
+				accounts[player].to_mine[i] += part
+				_flows.append([player, MINE, i, part])
+		from_mine[i] = amount
+		gold_left -= amount * prices[i]
+	_mine_deal = {"bought": from_mine, "spent": mine.gold - gold_left}
+	for player in players.size():
+		_buy_from_world(player, accounts[player], lacking[player])
 	return accounts
+
+
+## Buys from the outside world what citizens still lack and can't take out of their
+## stores, as far as their sales, savings and remaining stores will pay for it.
+func _buy_from_world(player: int, account: Dictionary, lacking: PackedFloat32Array) -> void:
+	var owner := players[player]
+	var wanted := PackedFloat32Array()
+	var spare_stores := PackedFloat32Array()
+	for i in prices.size():
+		wanted.append(maxf(lacking[i] - owner.reserves[i], 0.0))
+		spare_stores.append(maxf(owner.reserves[i] - lacking[i], 0.0))
+	var bill := value_of(wanted) * Economy.WORLD_SELL
+	if bill <= 0.0:
+		return
+	var money: float = account.earned - account.cost + owner.savings + value_of(spare_stores)
+	var share := clampf(money / bill, 0.0, 1.0)
+	for i in prices.size():
+		var amount: float = wanted[i] * share
+		if amount > 0.0:
+			account.imported[i] = amount
+			account.cost += amount * prices[i] * Economy.WORLD_SELL
+			_flows.append([WORLD, player, i, amount])
+
+
+## What the mine would like to buy this payout: "upkeep" for the miners it has,
+## and "growth", the goods towards the next miners that it doesn't already hold.
+func mine_demand() -> Dictionary:
+	var upkeep := PackedFloat32Array()
+	var growth := PackedFloat32Array()
+	var new_miners := 0
+	if mine.miners < GoldMine.MAX_MINERS:
+		new_miners = maxi(1, roundi(mine.miners * GoldMine.GROWTH_RATE))
+	for i in prices.size():
+		upkeep.append(mine.miners * Citizen.NEEDS[i])
+		growth.append(maxf(new_miners * GoldMine.BUILD_COST[i] - mine.stock[i], 0.0))
+	return {"upkeep": upkeep, "growth": growth}
+
+
+## Run at each payout, once the market has run: the mine pays for what it bought,
+## its miners eat, and then they either grow in number or go hungry. Last, they mine.
+func _run_mine() -> void:
+	var bought: PackedFloat32Array = _mine_deal.bought
+	var wanted := mine_demand()
+	mine.gold -= _mine_deal.spent
+	var fed := 0.0
+	for i in prices.size():
+		var eaten := minf(bought[i], wanted.upkeep[i])
+		fed += eaten / wanted.upkeep[i] if wanted.upkeep[i] > 0.0 else 1.0
+		mine.stock[i] += bought[i] - eaten  # the rest goes towards new miners
+	mine.fed = fed / prices.size()
+	if mine.fed < 0.999:
+		mine.carry -= mine.miners * GoldMine.STARVE_RATE * (1.0 - mine.fed)
+	else:
+		# As many new miners as the stock pays for, up to this payout's share.
+		var room := 0 if mine.miners >= GoldMine.MAX_MINERS else maxi(1, roundi(mine.miners * GoldMine.GROWTH_RATE))
+		var affordable := room
+		for i in prices.size():
+			if GoldMine.BUILD_COST[i] > 0.0:
+				affordable = mini(affordable, floori(mine.stock[i] / GoldMine.BUILD_COST[i]))
+		for i in prices.size():
+			mine.stock[i] -= affordable * GoldMine.BUILD_COST[i]
+		mine.miners += affordable
+	var change := int(mine.carry)  # whole miners only; the rest carries over
+	mine.carry -= change
+	mine.miners = clampi(mine.miners + change, 1, GoldMine.MAX_MINERS)
+	mine.gold += mine.miners * GoldMine.GOLD_PER_MINER
 
 
 ## Gold to train a unit. Settlers cost more the more settlements you have.
@@ -728,8 +822,8 @@ func _update_prices() -> void:
 		for i in made.size():
 			made[i] += amounts[i]
 	for i in prices.size():
-		var demand: float = people * Citizen.NEEDS[i] + Economy.WORLD_TRADE
-		var target := Economy.BASE_PRICE * pow(demand / (made[i] + Economy.WORLD_TRADE), Economy.PRICE_POWER)
+		var demand: float = (people + mine.miners) * Citizen.NEEDS[i] + Economy.PRICE_BALLAST
+		var target := Economy.BASE_PRICE * pow(demand / (made[i] + Economy.PRICE_BALLAST), Economy.PRICE_POWER)
 		target = clampf(target, Economy.PRICE_MIN, Economy.PRICE_MAX)
 		prices[i] = lerpf(prices[i], target, Economy.PRICE_SPEED)
 
@@ -737,10 +831,13 @@ func _update_prices() -> void:
 ## Run at each payout: citizens cover their needs, pay tax and store or save the rest,
 ## happiness moves, settlements grow or shrink, then some citizens rethink their jobs.
 func _feed_citizens(player: int, account: Dictionary) -> void:
+	var owner := players[player]
+	owner.income = 0.0
+	owner.sales = account.earned - account.own
+	owner.spending = account.cost - account.own
 	var people := population_of(player)
 	if people == 0:
 		return
-	var owner := players[player]
 	_settle_accounts(player, account)
 	owner.happiness = clampf(owner.happiness + happiness_change(owner.needs_met), 0.0, 100.0)
 
@@ -796,19 +893,27 @@ func _emigrate(citizen_id: int, from: int) -> void:
 	_choose_job(citizen)
 
 
-## Pays for a player's needs and tax out of what their citizens earned. Anything
-## over fills their stores, then their savings; anything missing comes out of the
-## stores.
+## Works out how well a player's needs were met, and pays their tax out of what
+## their citizens earned. What they lack that nobody sold them comes out of their
+## stores. If what they bought cost more than they earned, they pay the difference
+## out of the stores too, and buy less. Anything over fills their stores, then their
+## savings.
 func _settle_accounts(player: int, account: Dictionary) -> void:
 	var owner := players[player]
 	var needs := needs_of(player)
-	var cost: float = account.cost
-	var earned: float = account.earned
-	var stored := value_of(owner.reserves)
-	if earned >= cost:
-		owner.needs_met = 1.0
-		owner.gold += gold_income(player, account)
-		var left := (earned - cost) * (1.0 - owner.tax)
+	var made := production_of(player)
+	var got := PackedFloat32Array()  # how much of each need they have covered so far
+	for i in needs.size():
+		got.append(minf(made[i], needs[i]) + account.bought[i] + account.imported[i])
+		var lacking := maxf(needs[i] - got[i], 0.0)
+		var taken := minf(lacking, owner.reserves[i])
+		owner.reserves[i] -= taken
+		got[i] += taken
+	var surplus: float = account.earned - account.cost
+	if surplus >= 0.0:
+		owner.income = gold_income(player, account)
+		owner.gold += owner.income
+		var left := surplus * (1.0 - owner.tax)
 		var gaps := PackedFloat32Array()
 		for i in needs.size():
 			gaps.append(maxf(needs[i] * Economy.RESERVE_PAYOUTS - owner.reserves[i], 0.0))
@@ -818,12 +923,28 @@ func _settle_accounts(player: int, account: Dictionary) -> void:
 			owner.reserves[i] += gaps[i] * filled
 		owner.savings += left - gap_value * filled
 	else:
-		var drawn := minf(cost - earned, stored)
+		# The shortfall comes out of savings, then out of the stores.
+		var shortfall := -surplus
+		var spent := minf(shortfall, owner.savings)
+		owner.savings -= spent
+		shortfall -= spent
+		var stored := value_of(owner.reserves)
+		var drawn := minf(shortfall, stored)
 		if stored > 0.0:
 			for i in owner.reserves.size():
 				owner.reserves[i] *= 1.0 - drawn / stored
-		owner.needs_met = (earned + drawn) / cost
-		owner.gold += account.duties * owner.needs_met  # only on what was paid for
+		# What they still can't pay for, they don't buy.
+		var afford := 1.0  # (it may all have gone to the outside world, which is already paid for)
+		if account.purchases > 0.0:
+			afford = clampf((account.purchases - (shortfall - drawn)) / account.purchases, 0.0, 1.0)
+		for i in needs.size():
+			got[i] -= account.bought[i] * (1.0 - afford)
+		owner.income = account.duties * afford  # only on what was paid for
+		owner.gold += owner.income
+	var met := 0.0
+	for i in needs.size():
+		met += minf(got[i] / needs[i], 1.0) if needs[i] > 0.0 else 1.0
+	owner.needs_met = met / needs.size()
 	# A smaller population can't keep as much.
 	for i in needs.size():
 		owner.reserves[i] = minf(owner.reserves[i], needs[i] * Economy.RESERVE_PAYOUTS)
@@ -1069,6 +1190,7 @@ func _collect(delta: float) -> void:
 	_update_prices()
 	var accounts := run_market()
 	last_trades = _flows.duplicate()
+	_run_mine()
 	payouts += 1
 	for i in players.size():
 		_feed_citizens(i, accounts[i])
@@ -1096,7 +1218,8 @@ func _take_id() -> int:
 ## Squashes the state small enough to fit in one network packet.
 func _pack_state() -> PackedByteArray:
 	var accounts := players.map(func(player):
-		return [player.gold, player.tax, player.needs_met, player.happiness, player.reserves, player.tariffs])
+		return [player.gold, player.tax, player.needs_met, player.happiness, player.reserves, player.tariffs,
+				player.income, player.sales, player.spending])
 	var owners := PackedByteArray()  # 0 = no owner, 1 = player 0, and so on
 	for tile in map.tiles:
 		owners.append(tile.owner + 1)
@@ -1115,7 +1238,7 @@ func _pack_state() -> PackedByteArray:
 		packed_citizens.append_array([id, citizen.pos.x, citizen.pos.y,
 				citizen.settlement, citizen.job.x, citizen.job.y])
 	var state := [units, settlements, accounts, owners, time_to_collect, clock, turrets, packed_zombies, packed_bullets, packed_citizens, walls,
-			prices, buildings.keys(), winner, win_reason, held, last_trades, payouts]
+			prices, buildings.keys(), winner, win_reason, held, last_trades, payouts, mine]
 	return var_to_bytes(state).compress(FileAccess.COMPRESSION_GZIP)
 
 
@@ -1132,12 +1255,16 @@ func receive_state(packed: PackedByteArray) -> void:
 	for i in players.size():
 		players[i].reserves = state[2][i][4]
 		players[i].tariffs = state[2][i][5]
+		players[i].income = state[2][i][6]
+		players[i].sales = state[2][i][7]
+		players[i].spending = state[2][i][8]
 	prices = state[11]
 	winner = state[13]
 	win_reason = state[14]
 	held = state[15]
 	last_trades = state[16]
 	payouts = state[17]
+	mine = state[18]
 	buildings = {}
 	for cell in state[12]:
 		buildings[cell] = true

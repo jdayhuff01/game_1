@@ -2,6 +2,7 @@ class_name Economy
 ## Numbers for gold, tax and the market.
 
 const STARTING_GOLD := 150.0
+const STARTING_SAVINGS := 40.0  # each country's citizens begin with this much to spend
 
 # Tax. Citizens work less the higher it is: each 1% of tax is 1% less output.
 # Their player gets that share of whatever they make beyond their needs.
@@ -14,9 +15,10 @@ const TAX_STEP := 0.05
 const RESERVE_PAYOUTS := 5.0
 
 # The market. Countries sell to each other at the market price, plus any tariff.
-# The outside world always buys and sells too, at worse prices.
-const WORLD_BUY := 0.2  # what it pays, as a share of the market price
-const WORLD_SELL := 3.00  # what it charges
+# What they don't buy from each other, the gold mine buys at the market price.
+# The outside world sells anything, in any amount, at this many times the market
+# price. It never buys. Gold paid to it leaves the game.
+const WORLD_SELL := 2.0
 const EMBARGO := -1.0  # a "tariff" meaning no trade at all, either way
 # At no tariff citizens buy all they can from a rival. The share falls evenly as
 # the tariff rises, down to nothing at this one.
@@ -27,7 +29,7 @@ const PRICE_MIN := 2.0
 const PRICE_MAX := 10.0
 const PRICE_POWER := 0.5  # how hard scarcity pushes a price
 const PRICE_SPEED := 0.2  # how far a price moves towards its target each payout
-# The rest of the world makes and uses this much of each resource every payout.
+# Added to both the amount wanted and the amount made when working out a price.
 # It stops a handful of citizens swinging prices wildly; make it smaller to give
 # players more say.
-const WORLD_TRADE := 50.0
+const PRICE_BALLAST := 50.0

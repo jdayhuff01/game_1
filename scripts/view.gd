@@ -9,6 +9,11 @@ extends Node3D
 const CAMERA_TILT := 50.0  # degrees looking down; 90 would be straight down
 const ZOOM_MIN := 6.0
 const ZOOM_MAX := 24.0
+# Moving the camera with a track pad or the arrow keys. Distances are in hexes at the
+# normal zoom, and shrink or grow with the zoom.
+const PAN_PER_SCROLL := 0.9  # for one notch of two-finger scrolling
+const PAN_PER_GESTURE := 0.35  # for one unit of a two-finger swipe
+const PAN_KEY_SPEED := 12.0  # hexes a second with the arrow keys
 const TOP_BAR_HEIGHT := 48.0  # pixels
 const BOTTOM_BAR_HEIGHT := 56.0
 const CARAVAN_SPEED := 5.0  # hexes a trade icon crosses each second
@@ -33,6 +38,12 @@ var _phase_icon := TextureRect.new()  # sun or moon
 var _phase_timer := Label.new()
 var _night := ColorRect.new()  # see-through dark sheet over the world
 var _gold_label := Label.new()
+var _worked := MeshInstance3D.new()  # a faint wash over every hex someone is working
+var _worked_cells := {}  # cell -> owner, as last drawn
+var _money_label := Label.new()  # what the last payout's sales and purchases left you
+var _made_labels: Array[Label] = []  # in the top bar, what citizens make of each resource
+var _income_label := Label.new()  # what the last payout brought in
+var _flashed_payouts := 0  # the last payout the income flashed for
 var _market_cells: Array = []  # for each resource, its [price, made, needed, stored, trade] labels
 var _rival_cells := {}  # player -> {name, citizens, happiness, tax, theirs, slider, embargo}
 var _account := {}  # what the next payout looks like for this player
@@ -68,6 +79,8 @@ var _economy_button := Button.new()  # opens and closes the panel below
 var _market_panel := PanelContainer.new()  # prices and rivals
 var _confirm_button := Button.new()
 var _build_hint := Label.new()
+var _mine_label := Label.new()  # the gold mine's state, in the Economy panel
+var _market_scroll := ScrollContainer.new()
 var _trade_cells := {}  # [seller, buyer] -> Label, in the trade table of the Economy panel
 var _caravans: Array = []  # {sprite, from, to, age, delay, duration, color}, the icons walking between countries
 var _seen_payouts := -1
@@ -75,6 +88,14 @@ var _build_tab := PanelContainer.new()  # the list of things to build, beside th
 var _tab_walls := Button.new()
 var _tab_settler := Button.new()
 var _tab_warrior := Button.new()
+var _site_preview := -1  # the settlement whose button the mouse is on
+var _pending_unit := ""  # the unit the tab is picking a settlement for, or "" while it shows the main list
+var _site_page := VBoxContainer.new()  # the list of your settlements to train in
+var _site_heading := Label.new()
+var _site_list := VBoxContainer.new()
+var _site_buttons := {}  # settlement id -> its button
+var _tab_back := Button.new()
+var _tab_main := VBoxContainer.new()  # walls, settler and warrior
 
 
 func _ready() -> void:
@@ -86,6 +107,7 @@ func _ready() -> void:
 	for sprite_name in WorkBuildings.SPRITES:
 		_textures[sprite_name] = load("res://art/buildables/%s.png" % sprite_name)
 	_textures["turret"] = load(Turret.SPRITE)
+	_textures["gold_mine"] = load(GoldMine.SPRITE)
 	_textures["wall"] = load(Walls.SPRITE)
 	_textures["zombie"] = load(Zombie.SPRITE)
 	_textures["citizen"] = load(Citizen.SPRITE_PATH)
@@ -97,6 +119,7 @@ func _ready() -> void:
 
 	RenderingServer.set_default_clear_color(Color("14202c"))
 	_build_ground()
+	_add_sprite(self, "gold_mine", Hex.center(game.mine.cell) - Vector2(0, 0.25), GoldMine.SIZE)
 
 	_camera.fov = 40.0
 	add_child(_camera)
@@ -107,6 +130,7 @@ func _ready() -> void:
 	_hover.mesh = _outline_mesh([game.starts[0]], Color(1, 1, 1, 0.6), 0.04)
 	add_child(_hover)
 	add_child(_selected_outline)
+	add_child(_worked)
 	_wall_preview.mesh = _wall_box(Walls.HEIGHT, Walls.THICKNESS)
 	_wall_preview.material_override = _flat_material(Color(1, 1, 1, 0.5))
 	_wall_preview.visible = false
@@ -168,6 +192,33 @@ func _build_top_bar(layer: CanvasLayer) -> void:
 	_add_icon(row, "gold")
 	_gold_label.add_theme_font_size_override("font_size", 20)
 	row.add_child(_gold_label)
+	_income_label.add_theme_font_size_override("font_size", 20)
+	row.add_child(_income_label)
+
+	# What the citizens are making: green where that covers what they use, red where it doesn't.
+	var made_row := HBoxContainer.new()
+	made_row.add_theme_constant_override("separation", 14)
+	made_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.add_child(made_row)
+	for icon_name in ResourceTypes.ICONS:
+		var cell := HBoxContainer.new()
+		cell.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		made_row.add_child(cell)
+		var slot := PanelContainer.new()  # a light square, so dark pictures such as oil show
+		slot.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var light := StyleBoxFlat.new()
+		light.bg_color = Color("c9bfa6")
+		light.set_corner_radius_all(4)
+		light.set_content_margin_all(1)
+		slot.add_theme_stylebox_override("panel", light)
+		slot.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		cell.add_child(slot)
+		_add_icon(slot, icon_name)
+		var label := Label.new()
+		label.add_theme_font_size_override("font_size", 20)
+		label.custom_minimum_size.x = 34
+		cell.add_child(label)
+		_made_labels.append(label)
 
 	_happiness_bar.custom_minimum_size = Vector2(160, 24)
 	_happiness_bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
@@ -238,12 +289,16 @@ func _build_market(layer: CanvasLayer) -> void:
 	panel.mouse_filter = Control.MOUSE_FILTER_STOP
 	layer.add_child(panel)
 	var table := GridContainer.new()
-	table.columns = 6
+	table.columns = 7
 	table.add_theme_constant_override("h_separation", 16)
 	table.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	panel.add_child(column)
+	# Scrolls if the window is too short to show it all.
+	_market_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	panel.add_child(_market_scroll)
+	column.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_market_scroll.add_child(column)
 	column.add_child(table)
-	for heading in ["", "Price", "You make", "You need", "Stored", "Rivals"]:
+	for heading in ["", "Price", "You make", "You need", "Stored", "Rivals", "Mine"]:
 		var label := Label.new()
 		label.text = heading
 		table.add_child(label)
@@ -259,12 +314,16 @@ func _build_market(layer: CanvasLayer) -> void:
 		table.add_child(slot)
 		_add_icon(slot, icon_name)
 		var row := []
-		for i in 5:
+		for i in 6:
 			var label := Label.new()
 			label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 			table.add_child(label)
 			row.append(label)
 		_market_cells.append(row)
+	column.add_child(HSeparator.new())
+	column.add_child(_money_label)
+	_mine_label.add_theme_color_override("font_color", Color("e8d36a"))
+	column.add_child(_mine_label)
 	_build_rivals(column)
 	_build_trade_table(column)
 
@@ -323,78 +382,103 @@ func _build_rivals(column: VBoxContainer) -> void:
 		_rival_cells[other] = cells
 
 
-## Who sold what to whom at the last payout, in gold at today's prices. Hover a
-## figure to see the goods. Sellers are the rows, buyers the columns.
+## What changed hands at the last payout. The first table is your own trade with
+## each rival (and the outside world); the second is what each rival imported
+## from and exported to the other countries in total.
 func _build_trade_table(column: VBoxContainer) -> void:
 	column.add_child(HSeparator.new())
 	var title := Label.new()
-	title.text = "Trade at the last payout (gold value, seller down, buyer across)"
+	title.text = "Trade at the last payout"
 	column.add_child(title)
-	var table := GridContainer.new()
-	table.columns = game.players.size() + 3  # name, each country, the world, total
-	table.add_theme_constant_override("h_separation", 14)
-	table.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	column.add_child(table)
-	var parties := range(game.players.size()) + [Game.OUTSIDE]
-	var heading := Label.new()
-	heading.text = "Sold by"
-	table.add_child(heading)
-	for buyer in parties:
-		var label := Label.new()
-		label.text = _party_name(buyer)
-		label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-		_color_party(label, buyer)
-		table.add_child(label)
-	var sold_heading := Label.new()
-	sold_heading.text = "Total"
-	sold_heading.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	table.add_child(sold_heading)
-	for seller in parties:
-		var name_label := Label.new()
-		name_label.text = _party_name(seller)
-		_color_party(name_label, seller)
-		table.add_child(name_label)
-		for buyer in parties:
-			var label := Label.new()
-			label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-			label.mouse_filter = Control.MOUSE_FILTER_STOP  # so the tooltip shows
-			table.add_child(label)
-			_trade_cells[[seller, buyer]] = label
-		var total := Label.new()
-		total.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-		table.add_child(total)
-		_trade_cells[[seller, "total"]] = total
+	var mine := GridContainer.new()
+	mine.columns = 3
+	mine.add_theme_constant_override("h_separation", 16)
+	mine.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	column.add_child(mine)
+	for heading in ["You trade with", "You buy", "You sell"]:
+		_add_trade_label(mine, heading, false)
+	for other in range(game.players.size()) + [Game.MINE, Game.WORLD]:
+		if other == game.my_index():
+			continue
+		_color_party(_add_trade_label(mine, _party_name(other), false), other)
+		_trade_cells[["mine", other, "buy"]] = _add_trade_label(mine, "", true)
+		_trade_cells[["mine", other, "sell"]] = _add_trade_label(mine, "", true)
+	column.add_child(HSeparator.new())
+	var rivals := GridContainer.new()
+	rivals.columns = 3
+	rivals.add_theme_constant_override("h_separation", 16)
+	rivals.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	column.add_child(rivals)
+	for heading in ["Rival's total", "Imports", "Exports"]:
+		_add_trade_label(rivals, heading, false)
+	for other in game.players.size():
+		if other == game.my_index():
+			continue
+		_color_party(_add_trade_label(rivals, _party_name(other), false), other)
+		_trade_cells[["all", other, "in"]] = _add_trade_label(rivals, "", true)
+		_trade_cells[["all", other, "out"]] = _add_trade_label(rivals, "", true)
+
+
+func _add_trade_label(table: GridContainer, text: String, wide: bool) -> Label:
+	var label := Label.new()
+	label.text = text
+	if wide:
+		label.custom_minimum_size.x = 230
+	table.add_child(label)
+	return label
 
 
 func _party_name(party: int) -> String:
-	if party == Game.OUTSIDE:
-		return "World"
+	if party == Game.MINE:
+		return "Gold mine"
+	if party == Game.WORLD:
+		return "Outside world"
 	return "You" if party == game.my_index() else PlayerSettings.NAMES[party]
 
 
 func _color_party(label: Label, party: int) -> void:
-	if party != Game.OUTSIDE:
+	if party >= 0:
 		label.add_theme_color_override("font_color", game.players[party].color.lightened(0.3))
+
+
+## "3 wood, 2 oil" for amounts of [oil, wood, stone, cows]; "-" if there is nothing.
+func _goods_text(amounts: PackedFloat32Array) -> String:
+	var parts := []
+	for i in amounts.size():
+		if amounts[i] >= 0.5:
+			parts.append("%d %s" % [roundi(amounts[i]), ResourceTypes.NAMES[i].to_lower()])
+	return "-" if parts.is_empty() else ", ".join(parts)
 
 
 func _update_trade_table() -> void:
 	if not _market_panel.visible:
 		return
-	var parties := range(game.players.size()) + [Game.OUTSIDE]
-	for seller in parties:
-		var sent := 0.0
-		for buyer in parties:
-			var label: Label = _trade_cells[[seller, buyer]]
-			var amounts := game.traded_last_payout(seller, buyer)
-			var value := game.value_of(amounts)
-			var goods := []
-			for i in amounts.size():
-				if amounts[i] >= 0.5:
-					goods.append("%d %s" % [roundi(amounts[i]), ResourceTypes.NAMES[i].to_lower()])
-			label.text = "-" if value < 0.5 else str(roundi(value))
-			label.tooltip_text = ", ".join(goods) if not goods.is_empty() else "Nothing"
-			sent += value
-		_trade_cells[[seller, "total"]].text = str(roundi(sent))
+	var mine: Dictionary = game.mine
+	_mine_label.text = "Gold mine: %d miners, %d gold, %s" % [mine.miners, roundi(mine.gold),
+			"all fed, growing" if mine.fed >= 0.999 else "%d%% fed" % roundi(mine.fed * 100)]
+	var room := get_viewport().get_visible_rect().size.y - TOP_BAR_HEIGHT - BOTTOM_BAR_HEIGHT - 40
+	_market_scroll.custom_minimum_size.y = minf(_market_scroll.get_child(0).get_combined_minimum_size().y, room)
+	_market_scroll.custom_minimum_size.x = _market_scroll.get_child(0).get_combined_minimum_size().x + 12
+	var me := game.my_index()
+	for other in range(game.players.size()) + [Game.MINE, Game.WORLD]:
+		if other == me:
+			continue
+		_trade_cells[["mine", other, "buy"]].text = _goods_text(game.traded_last_payout(other, me))
+		_trade_cells[["mine", other, "sell"]].text = _goods_text(game.traded_last_payout(me, other))
+		if other < 0:
+			continue
+		# A rival's totals count trade with every country but the outside world.
+		var imports := PackedFloat32Array([0, 0, 0, 0])
+		var exports := PackedFloat32Array([0, 0, 0, 0])
+		for flow in game.last_trades:
+			if flow[0] < 0 or flow[1] < 0:
+				continue
+			if flow[1] == other:
+				imports[flow[2]] += flow[3]
+			elif flow[0] == other:
+				exports[flow[2]] += flow[3]
+		_trade_cells[["all", other, "in"]].text = _goods_text(imports)
+		_trade_cells[["all", other, "out"]].text = _goods_text(exports)
 
 
 func _tariff_text(rate: float) -> String:
@@ -436,6 +520,15 @@ func _update_market() -> void:
 		# Plus is what rivals are buying from you, minus what you buy from them.
 		var trade := roundi(_account.sold[i] - _account.bought[i])
 		_market_cells[i][4].text = "%+d" % trade if trade != 0 else "0"
+		_market_cells[i][5].text = str(roundi(_account.to_mine[i]))
+	_update_money_label()
+
+
+## What citizens sold and bought at the last payout, and what that left you.
+func _update_money_label() -> void:
+	var player := game.players[game.my_index()]
+	_money_label.text = "Last payout:  sold %d   bought %d   you gained %+.1f" % [
+			roundi(player.sales), roundi(player.spending), player.income]
 
 
 func _build_victory(layer: CanvasLayer) -> void:
@@ -537,13 +630,19 @@ func _build_bottom_bar(layer: CanvasLayer) -> void:
 		button.focus_mode = Control.FOCUS_NONE  # so it never swallows key presses
 		row.add_child(button)
 	_confirm_button.pressed.connect(_confirm_walls)
-	_mode_button.pressed.connect(func():
-		if _build_mode:
-			_set_build_mode(false)
-		else:
-			_build_tab.visible = not _build_tab.visible)
+	_mode_button.pressed.connect(_toggle_build)
 	_build_build_tab(layer)
 	_set_build_mode(false)
+
+
+## The Build button and the B key: finishes wall building, else opens or closes the tab.
+func _toggle_build() -> void:
+	if _build_mode:
+		_set_build_mode(false)
+	elif _build_tab.visible:
+		_close_build_tab()
+	else:
+		_build_tab.visible = true
 
 
 ## The tab that opens above the Build button: walls, settlers and warriors.
@@ -564,9 +663,21 @@ func _build_build_tab(layer: CanvasLayer) -> void:
 	_build_tab.add_theme_stylebox_override("panel", background)
 	_build_tab.visible = false
 	layer.add_child(_build_tab)
-	var column := VBoxContainer.new()
+	var column := _tab_main
 	column.add_theme_constant_override("separation", 6)
 	_build_tab.add_child(column)
+	_site_page.add_theme_constant_override("separation", 6)
+	_site_page.visible = false
+	_build_tab.add_child(_site_page)
+	_site_heading.add_theme_font_size_override("font_size", 18)
+	_site_page.add_child(_site_heading)
+	_site_list.add_theme_constant_override("separation", 6)
+	_site_page.add_child(_site_list)
+	_tab_back.text = "Back"
+	_tab_back.add_theme_font_size_override("font_size", 18)
+	_tab_back.focus_mode = Control.FOCUS_NONE
+	_tab_back.pressed.connect(func(): _show_build_page(""))
+	_site_page.add_child(_tab_back)
 	var heading := Label.new()
 	heading.text = "Build"
 	heading.add_theme_font_size_override("font_size", 18)
@@ -598,15 +709,86 @@ func _training_site() -> int:
 	return -1
 
 
+## With more than one settlement, asks which one should train the unit. With one,
+## there is nothing to choose, so it just goes there.
 func _train_from_tab(type: String) -> void:
-	var site := _training_site()
-	if site >= 0 and game.players[game.my_index()].can_afford(game.train_cost(game.my_index(), type)):
-		game.request_train.rpc_id(1, site, type)
+	var me := game.my_index()
+	if not game.players[me].can_afford(game.train_cost(me, type)):
+		return
+	var mine := _my_settlements()
+	if mine.size() == 1:
+		if game.settlements[mine[0]].training == "":
+			game.request_train.rpc_id(1, mine[0], type)
+	elif mine.size() > 1:
+		_show_build_page(type)
+
+
+func _my_settlements() -> Array:
+	var me := game.my_index()
+	return game.settlements.keys().filter(func(id): return game.settlements[id].owner == me)
+
+
+## "" shows walls, settlers and warriors; a unit type shows where to train it.
+func _show_build_page(type: String) -> void:
+	_pending_unit = type
+	_site_preview = -1
+	_tab_main.visible = type == ""
+	_site_page.visible = type != ""
+
+
+func _close_build_tab() -> void:
+	_build_tab.visible = false
+	_show_build_page("")
+
+
+func _train_at(site: int) -> void:
+	var me := game.my_index()
+	if _pending_unit != "" and game.settlements.has(site) and game.settlements[site].training == "" \
+			and game.players[me].can_afford(game.train_cost(me, _pending_unit)):
+		game.request_train.rpc_id(1, site, _pending_unit)
+		_close_build_tab()
+
+
+## Keeps the list of settlements in step with the game: one button each, with how many
+## citizens it has and whether it is busy. You can also click a settlement on the map.
+func _update_site_page() -> void:
+	var me := game.my_index()
+	var mine := _my_settlements()
+	for id in _site_buttons.keys():
+		if not mine.has(id):
+			_site_buttons[id].queue_free()
+			_site_buttons.erase(id)
+	var cost: int = game.train_cost(me, _pending_unit)
+	_site_heading.text = "%s (%d gold): where?" % [_pending_unit.capitalize(), cost]
+	for n in mine.size():
+		var id: int = mine[n]
+		if not _site_buttons.has(id):
+			var button := Button.new()
+			button.add_theme_font_size_override("font_size", 18)
+			button.custom_minimum_size.x = 260
+			button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+			button.focus_mode = Control.FOCUS_NONE
+			button.pressed.connect(_train_at.bind(id))
+			# Pointing at one shows which it is on the map.
+			button.mouse_entered.connect(func(): _site_preview = id)
+			button.mouse_exited.connect(func(): _site_preview = -1 if _site_preview == id else _site_preview)
+			_site_list.add_child(button)
+			_site_buttons[id] = button
+		var settlement: Dictionary = game.settlements[id]
+		var button: Button = _site_buttons[id]
+		_site_list.move_child(button, n)
+		var note := ""
+		if settlement.training != "":
+			note = "  (training %s)" % settlement.training
+		button.text = "Settlement %d  -  %d citizens%s" % [n + 1, game.citizens_of(id).size(), note]
+		button.disabled = settlement.training != ""
 
 
 func _update_build_tab() -> void:
 	if not _build_tab.visible:
 		return
+	if _pending_unit != "":
+		_update_site_page()
 	var me := game.my_index()
 	var gold: float = game.players[me].gold
 	_tab_walls.text = "Walls  (%d gold each)" % Walls.COST
@@ -626,7 +808,7 @@ func _update_build_tab() -> void:
 
 func _set_build_mode(on: bool) -> void:
 	_build_mode = on
-	_mode_button.text = "Done" if on else "Build"
+	_mode_button.text = "Done" if on else "Build (B)"
 	_confirm_button.visible = on
 	_planned = []
 	_painting = null
@@ -801,6 +983,31 @@ func _add_sprite(parent: Node, sprite_name: String, pos: Vector2, size: float) -
 	return sprite
 
 
+## Washes every hex that has a worker on it, in its owner's colour, so the land
+## in use can be told from the land that isn't, with or without a work building.
+func _update_worked() -> void:
+	var now := {}
+	for citizen in game.citizens.values():
+		if citizen.job != Game.NO_JOB and game.map.in_bounds(citizen.job):
+			now[citizen.job] = game.map.tile_at(citizen.job).owner
+	if now == _worked_cells:
+		return
+	_worked_cells = now
+	var mesh := ImmediateMesh.new()
+	for player in game.players.size():
+		var cells := now.keys().filter(func(cell): return now[cell] == player)
+		if cells.is_empty():
+			continue
+		mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES, _flat_material(Color(game.players[player].color.lightened(0.25), 0.2)))
+		for cell in cells:
+			var middle := Hex.center(cell)
+			for i in 6:
+				for point in [middle, Hex.corner(cell, i), Hex.corner(cell, (i + 1) % 6)]:
+					mesh.surface_add_vertex(_to_3d(point, 0.008))
+		mesh.surface_end()
+	_worked.mesh = mesh
+
+
 ## The outline around a group of hexes, as a ribbon lying on the ground.
 func _outline_mesh(cells: Array, color: Color, width: float) -> ImmediateMesh:
 	var mesh := ImmediateMesh.new()
@@ -824,6 +1031,9 @@ func _outline_mesh(cells: Array, color: Color, width: float) -> ImmediateMesh:
 # --- Every frame --------------------------------------------------------------
 
 func _process(delta: float) -> void:
+	var keys := Input.get_vector("ui_left", "ui_right", "ui_up", "ui_down")
+	if keys != Vector2.ZERO:
+		_pan(keys * PAN_KEY_SPEED * delta)
 	_place_camera()
 	# Forget things that have died or been used up.
 	selected_units = selected_units.filter(func(id): return game.units.has(id))
@@ -832,6 +1042,7 @@ func _process(delta: float) -> void:
 	_update_settlements()
 	_update_turrets()
 	_update_buildings()
+	_update_worked()
 	_update_walls()
 	_update_zombies(delta)
 	_update_citizens(delta)
@@ -850,8 +1061,7 @@ func _process(delta: float) -> void:
 
 
 ## One icon walks from the seller to the buyer for each kind of goods that changed
-## hands at a payout, between the two closest settlements. Trade with the outside
-## world isn't drawn: it has no place on the map.
+## hands at a payout, between the two closest settlements, or to the gold mine.
 func _update_caravans(delta: float) -> void:
 	if _seen_payouts < 0:
 		_seen_payouts = game.payouts  # joined part way through: don't replay old ones
@@ -873,7 +1083,7 @@ func _update_caravans(delta: float) -> void:
 func _send_caravans() -> void:
 	var queued := 0
 	for flow in game.last_trades:
-		if flow[0] == Game.OUTSIDE or flow[1] == Game.OUTSIDE or flow[3] < 0.5:
+		if flow[3] < 0.5:
 			continue
 		var route := _closest_settlements(flow[0], flow[1])
 		if route.is_empty():
@@ -893,10 +1103,18 @@ func _send_caravans() -> void:
 		queued += 1
 
 
-## The centres of the nearest pair of settlements, one from each of two countries.
+## The centres of the nearest pair of settlements, one from each of two countries,
+## or of a country's nearest settlement and the gold mine (b == Game.MINE).
 func _closest_settlements(a: int, b: int) -> Array:
 	var best := []
 	var best_distance := 1 << 30
+	if b == Game.MINE:
+		for first in game.settlements.values():
+			var distance := Hex.distance(first.cell, game.mine.cell)
+			if first.owner == a and distance < best_distance:
+				best_distance = distance
+				best = [Hex.center(first.cell), Hex.center(game.mine.cell)]
+		return best
 	for first in game.settlements.values():
 		for second in game.settlements.values():
 			if first.owner != a or second.owner != b:
@@ -1143,6 +1361,34 @@ func _update_day_night(delta: float) -> void:
 	_phase_timer.text = "%d:%02d" % [left / 60, left % 60]
 
 
+## A scroll event. A mouse wheel clicks in whole notches and zooms. Two-finger scrolling on
+## a track pad (which many systems send as scrolling too, in fractions of a notch, sideways
+## as well) moves the camera. Ctrl and scroll always zooms, which is how many systems send a pinch.
+func _scroll(event: InputEventMouseButton) -> void:
+	var button := event.button_index
+	var sideways := button == MOUSE_BUTTON_WHEEL_LEFT or button == MOUSE_BUTTON_WHEEL_RIGHT
+	var whole_notch := is_equal_approx(event.factor, 1.0) or event.factor == 0.0
+	if not sideways and (event.ctrl_pressed or (whole_notch and not event.shift_pressed)):
+		_zoom = clampf(_zoom * (1.0 / 1.1 if button == MOUSE_BUTTON_WHEEL_UP else 1.1), ZOOM_MIN, ZOOM_MAX)
+		return
+	var amount := PAN_PER_SCROLL * (1.0 if event.factor == 0.0 else event.factor)
+	match button:
+		MOUSE_BUTTON_WHEEL_UP:
+			_pan(Vector2(0, -amount))
+		MOUSE_BUTTON_WHEEL_DOWN:
+			_pan(Vector2(0, amount))
+		MOUSE_BUTTON_WHEEL_LEFT:
+			_pan(Vector2(-amount, 0))
+		MOUSE_BUTTON_WHEEL_RIGHT:
+			_pan(Vector2(amount, 0))
+
+
+## Moves the camera by "amount" hexes at the normal zoom, further when zoomed out.
+func _pan(amount: Vector2) -> void:
+	_focus += amount * _zoom / 12.0
+	_place_camera()
+
+
 ## Moves the camera so the ground stays under the mouse as it is dragged.
 func _drag_camera(from: Vector2, to: Vector2) -> void:
 	_focus += _ground_under(from) - _ground_under(to)
@@ -1172,7 +1418,7 @@ func _update_settlements() -> void:
 			root.add_child(border)
 			_settlement_nodes[id] = {"root": root, "border": border, "selected": null}
 		var nodes: Dictionary = _settlement_nodes[id]
-		var selected: bool = id == selected_settlement
+		var selected: bool = id == selected_settlement or id == _site_preview
 		if nodes.selected != selected:
 			nodes.selected = selected
 			var color: Color = Color.WHITE if selected else game.players[settlement.owner].color
@@ -1283,10 +1529,15 @@ func _unhandled_input(event: InputEvent) -> void:
 				_drag_start = null
 		elif event.button_index == MOUSE_BUTTON_RIGHT and event.pressed:
 			_right_click(mouse)
-		elif event.button_index == MOUSE_BUTTON_WHEEL_UP and event.pressed:
-			_zoom = maxf(_zoom / 1.1, ZOOM_MIN)
-		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN and event.pressed:
-			_zoom = minf(_zoom * 1.1, ZOOM_MAX)
+		elif event.pressed and event.button_index in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN,
+				MOUSE_BUTTON_WHEEL_LEFT, MOUSE_BUTTON_WHEEL_RIGHT]:
+			_scroll(event)
+	elif event is InputEventPanGesture:
+		# Two fingers on a track pad.
+		_pan(event.delta * PAN_PER_GESTURE)
+	elif event is InputEventMagnifyGesture:
+		# Pinching.
+		_zoom = clampf(_zoom / event.factor, ZOOM_MIN, ZOOM_MAX)
 	elif event is InputEventMouseMotion and event.button_mask & MOUSE_BUTTON_MASK_MIDDLE:
 		# The scroll wheel is being held down as the mouse moves.
 		_drag_camera(event.position - event.relative, event.position)
@@ -1305,8 +1556,10 @@ func _unhandled_input(event: InputEvent) -> void:
 			_confirm_walls()
 		elif event.keycode == KEY_E:
 			_economy_button.button_pressed = not _economy_button.button_pressed
+		elif event.keycode == KEY_B:
+			_toggle_build()
 		elif event.keycode == KEY_ESCAPE and _build_tab.visible:
-			_build_tab.visible = false
+			_close_build_tab()
 		elif event.keycode == KEY_ESCAPE and _economy_button.button_pressed:
 			_economy_button.button_pressed = false
 		elif event.keycode == KEY_ESCAPE:
@@ -1324,6 +1577,14 @@ func _unhandled_input(event: InputEvent) -> void:
 func _select(box: Rect2) -> void:
 	var me := game.my_index()
 	var is_click := box.size.length() < 6.0
+	if _pending_unit != "" and is_click and _build_tab.visible:
+		# Choosing where to train: a click on one of your settlements picks it.
+		for id in _my_settlements():
+			var middle := Hex.center(game.settlements[id].cell)
+			if _cell_under(box.position) == game.settlements[id].cell \
+					or _screen_of(middle).distance_to(box.position) < _screen_radius(middle):
+				_train_at(id)
+		return
 	var previous := selected_units
 	selected_units = []
 	selected_settlement = -1
@@ -1354,11 +1615,28 @@ func _select(box: Rect2) -> void:
 			game.request_move.rpc_id(1, previous, target)  # and they are deselected
 
 
+## Blinks the income a few times, so a new payout is noticed.
+func _flash_income() -> void:
+	var tween := _income_label.create_tween().set_loops(3)
+	tween.tween_property(_income_label, "modulate", Color(1.0, 0.8, 0.1), 0.15)
+	tween.tween_property(_income_label, "modulate", Color.WHITE, 0.25)
+
+
 func _update_info() -> void:
 	var me := game.my_index()
 	var player := game.players[me]
 	_account = game.run_market()[me]
-	_gold_label.text = "%d  +%.1f" % [player.gold, game.gold_income(me, _account)]
+	_gold_label.text = "%d" % player.gold
+	_income_label.text = "+%.1f" % player.income
+	var made := game.production_of(me)
+	var people := game.population_of(me)
+	for i in _made_labels.size():
+		_made_labels[i].text = str(roundi(made[i]))
+		_made_labels[i].add_theme_color_override("font_color",
+				Color("8fd694") if made[i] >= people * Citizen.NEEDS[i] - 0.001 else Color("e07a6f"))
+	if game.payouts != _flashed_payouts:
+		_flashed_payouts = game.payouts
+		_flash_income()
 	_tax_label.text = "Tax %d%%  (work %d%%)" % [roundi(player.tax * 100), roundi((1.0 - player.tax) * 100)]
 	_update_market()
 	_update_rivals()
@@ -1387,6 +1665,8 @@ func _update_info() -> void:
 		if tile.owner != Tile.NO_OWNER:
 			owner_name = "you" if tile.owner == me else PlayerSettings.NAMES[tile.owner]
 		lines.append("Each worker makes %s    Owner: %s" % [_amount_text(game.yields_at(hovered)), owner_name])
+		if hovered == game.mine.cell:
+			lines.append("Gold mine: %d miners, %d gold. It buys what the countries have left over." % [game.mine.miners, roundi(game.mine.gold)])
 		if game.buildings.has(hovered):
 			lines.append(WorkBuildings.NAMES[tile.terrain])
 		if tile.owner != Tile.NO_OWNER:
@@ -1433,7 +1713,40 @@ func _draw_health(pos: Vector2, health: float) -> void:
 	_overlay.draw_rect(Rect2(top, Vector2(width * maxf(health, 0.0), 5)), Color.GREEN)
 
 
+## Faint numbers in the middle of each hex: what one worker makes there, doubled once
+## it has a work building. Poor hexes are white and rich ones blue. They fade out as you zoom away.
+func _draw_richness() -> void:
+	var size := _overlay.size
+	var corners := [Vector2.ZERO, Vector2(size.x, 0), size, Vector2(0, size.y)].map(_ground_under)
+	var area := Rect2(corners[0], Vector2.ZERO)
+	for corner in corners:
+		area = area.expand(corner)
+	area = area.grow(0.6)
+	var font := ThemeDB.fallback_font
+	for cell in _all_cells():
+		var middle := Hex.center(cell)
+		if not area.has_point(middle) or not game.map.is_land(cell):
+			continue
+		var radius := _screen_radius(middle)
+		if radius < 12.0:
+			return  # too far out to read; the rest are as far or further
+		var amount: int = roundi(game.yields_at(cell)[game.map.terrain_at(cell)])
+		# The colour goes by the hex itself, so a building doesn't change it.
+		var richness := float(game.map.tile_at(cell).richness - Citizen.RICHNESS_MIN) \
+				/ (Citizen.RICHNESS_MAX - Citizen.RICHNESS_MIN)
+		var color := Color(1, 1, 1, 0.5).lerp(Color(0.3, 0.62, 1.0, 0.85), richness)
+		var font_size := clampi(roundi(radius * 0.5), 10, 20)
+		var on_ground := _camera.unproject_position(_to_3d(middle))  # the hex's own middle
+		var at := on_ground + Vector2(-30, font_size * 0.35)
+		_overlay.draw_string_outline(font, at, str(amount), HORIZONTAL_ALIGNMENT_CENTER, 60, font_size, 3, Color(0, 0, 0, color.a * 0.6))
+		_overlay.draw_string(font, at, str(amount), HORIZONTAL_ALIGNMENT_CENTER, 60, font_size, color)
+
+
 func _draw_overlay() -> void:
+	_draw_richness()
+	var above := _screen_of(Hex.center(game.mine.cell)) + Vector2(0, -_screen_radius(Hex.center(game.mine.cell)) * 1.6)
+	var text := "Gold mine  %d" % game.mine.miners
+	_overlay.draw_string(ThemeDB.fallback_font, above + Vector2(-60, 0), text, HORIZONTAL_ALIGNMENT_CENTER, 120, 16, Color("e8d36a"))
 	# A line under each walking icon, in the colour of the country that sells.
 	for caravan in _caravans:
 		if caravan.sprite.visible:
