@@ -1,7 +1,7 @@
 class_name Economy
 ## Numbers for gold, tax and the market.
 
-const STARTING_GOLD := 150.0
+const STARTING_GOLD := 250.0
 const STARTING_SAVINGS := 40.0  # each country's citizens begin with this much to spend
 
 # Tax. Citizens work less the higher it is: each 1% of tax is 1% less output.
@@ -24,6 +24,12 @@ const EMBARGO := -1.0  # a "tariff" meaning no trade at all, either way
 # the tariff rises, down to nothing at this one.
 const TARIFF_MAX := 0.5
 const TARIFF_STEP := 0.01
+# Moving goods costs this share of their price for each hex they travel (the
+# shortest way over land between the two countries' nearest settlements). It is
+# paid by whoever buys, or by the seller when the gold mine buys, and goes to the
+# carters, so it leaves the game. It counts like a tariff nobody collects: the
+# further away the buyer, the less of its shortfall it will buy from there.
+const SHIPPING_PER_HEX := 0.0015
 const BASE_PRICE := 5.0
 const PRICE_MIN := 2.0
 const PRICE_MAX := 10.0

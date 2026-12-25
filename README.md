@@ -1,6 +1,6 @@
 # Hearthlands
 
-A small real-time, two-player strategy game made with Godot 4.8 and GDScript.
+A small turn-based, two-player strategy game made with Godot 4.8 and GDScript.
 Hex tiles on a 3D ground, with 2D pixel sprites standing on them.
 
 ## Run it
@@ -17,19 +17,40 @@ Hex tiles on a 3D ground, with 2D pixel sprites standing on them.
 | Left click elsewhere, settlements included | Move selected units there |
 | Esc (or drag a box over empty ground) | Deselect |
 | Right click your settler | Build menu: settlement |
-| Right click an empty hex you own | Build menu: turret |
+| Right click a hex you own | Build menu: turret, and build or upgrade its work building |
 | Right click one of your turrets | Demolish it for a quarter of its cost back |
-| 1 / 2 | Selected settlement trains a warrior / settler |
+| 1 / 2 / 3 | Selected settlement trains a warrior / settler / archer |
 | Economy button or E | Open or close prices and rivals (Esc also closes it) |
 | Build button, bottom right | Open the build tab: Walls, Settler, Warrior (Esc closes it) |
 | Build tab: Settler or Warrior | Train one in the selected settlement, or any free one |
 | Build tab: Walls | Enter wall mode |
 | Build mode: left click or drag along hex sides | Plan walls (click a planned one to remove it) |
 | Build mode: Build button or Enter | Build the planned walls |
-| Build mode: Done, Esc or right click | Leave build mode |
+| Build mode: Cancel, Esc or right click | Leave build mode |
 | Hold the scroll wheel down and drag | Move the camera |
 | Two fingers on a track pad, or the arrow keys | Move the camera |
 | Mouse wheel, pinching, or Ctrl and scroll | Zoom |
+
+## Turns
+Every turn has two phases.
+
+**Selection phase** (30 seconds, or until every person has clicked **Done** / pressed Space; click
+again to take it back). Everyone chooses at the same time, and **nothing on the board changes**: no
+walking, building, training, founding or trading. Each thing you ask for is added to your **orders
+list** (bottom left) as a numbered step, because the order can matter, for example "move the
+settler there" and then "found a settlement". Each order is marked on the map with a numbered badge,
+and moves are drawn as a line with an arrowhead along the route the unit will take. You can move an
+order up or down, cancel it, or clear them all. Gold is set aside as you order, so you can only order
+what you can afford (the top bar shows your gold after orders). Tax and tariffs are policies, so they
+take effect straight away. The computer's countries queue their orders at the start of the phase.
+
+**Action phase.** Every country's orders then run in the order they were given, all countries at the
+same time. A move holds up the orders after it until its units arrive. The phase plays faster than
+real time and ends as soon as everything has finished moving, building, training and fighting (a
+little longer at night while zombies are about). Alerts pop up at the top for things that happened:
+settlements founded, buildings, turrets, walls and units finished, units arrived, and orders that
+couldn't be carried out because things changed. Trading and pay day happen as each turn ends. The
+numbers are in `scripts/constants/turns.gd`.
 
 ## Resources and citizens
 Building a settlement claims every unowned hex within `CLAIM_RADIUS` of it and brings 3 citizens.
@@ -37,7 +58,7 @@ Each citizen picks a hex to work, at most 2 to a hex, favouring whatever you are
 makes only its terrain's resource: forest gives wood, mountain stone and plains cows,
 and desert oil. How many a worker makes depends on the hex: each has its own number from 1 to 12, shown faintly
 on the hex. Land with nobody working it gives nothing. Players hold only gold, and you start
-with 150.
+with 250.
 
 **Tax** (0 to 60%, starting at 20%, slider at the bottom left) slows work down: each 1% of tax is 1%
 less output. Every 30 seconds citizens cover their needs (1 oil, 1 wood, 1 stone and 1 cow each,
@@ -47,8 +68,24 @@ pushing tax too high earns less, not more.
 **Stores.** What is left fills stores of up to 5 payouts' worth of each need. They are used when
 production no longer covers needs, so a well stocked country can carry a high tax for a while.
 
-**Work buildings.** Once stores are full, citizens save up and put up mines, lumber camps, quarries
-and farms by themselves. A building doubles what a worker makes on that hex, so richer land can bear more tax.
+**Work buildings.** Oil wells, lumber camps, quarries and farms make more from a hex, and each has
+5 levels. A worker makes the hex's richness times 2 at level 1, then 2.5, 3, 3.5 and 4 at level 5. Each level has
+its own bigger picture, and it plays an animation while citizens work the hex. There are two ways up:
+citizens save up and build and improve them by themselves (one thing per trade, new buildings first and
+then the best upgrade), or you pay gold: right click a hex you own and pick Build or Upgrade (60, 90,
+130, 180 and 250 gold for levels 1 to 5). Orders are only taken while planning. A turret built on a hex
+replaces its building. Richer land can bear more tax. The numbers are in
+`scripts/constants/buildables/work_buildings.gd`.
+
+**Shipping and marketplaces.** Moving goods costs money. Every trade pays a shipping fee of 0.15% of the price
+for each hex of the route between the two countries' nearest settlements (the buyer pays it, or the seller when
+the gold mine buys). The fee leaves the game, and the Economy panel shows each rival's shipping as a percentage
+over the price (or "no road" if there is no land route). Traders and caravans now walk the actual route, hex by
+hex, instead of a straight line. A **marketplace** (5 levels, animated) cuts the shipping on your trades by 10%,
+20%, 30%, 40% and 50%. Build one the same way as a work building: citizens build them once they pay shipping, or
+right click a hex you own and pay 70, 100, 140, 190 or 260 gold for levels 1 to 5. A
+hex holds a marketplace or a work building, not both. The fee is SHIPPING_PER_HEX in
+scripts/constants/economy.gd.
 
 One market sets a price for each resource, shown in the Economy panel. What is made less than it is wanted
 gets dearer. Prices start at 1, move a fifth of the way to their target each payout and stay
@@ -70,7 +107,7 @@ The last citizen in a settlement always stays.
 Citizens can't be selected or hurt, and they vanish if their settlement is destroyed. Their numbers
 are in `scripts/constants/sprites/citizen.gd`.
 
-A warrior costs 30 gold. A settler costs 100, plus 25 for each settlement you have.
+A warrior costs 30 gold. A settler costs 60, plus 10 for each settlement you have.
 
 ## Trade, tariffs and migration
 A match has four countries. The computer runs any that a person doesn't: a merchant (low tax, open
@@ -87,8 +124,8 @@ and gold paid to it leaves the game.
 
 ## The gold mine
 A neutral gold mine stands in the middle of the map. Nobody can attack it. Its miners each mine 20
-gold a payout and need what citizens need; the mine also buys goods to train more miners (8% more
-each payout while all are fed). After the countries have traded with each other, the mine buys what
+gold a payout and need what citizens need; the mine also buys goods to train more miners (12% more
+each payout while all are fed, from 10 miners up to 250). After the countries have traded with each other, the mine buys what
 is left over at the market price, with the gold it mined. That is the only way gold enters the game,
 so it is where a surplus turns into money. If it can't buy enough to feed its miners they leave.
 Its numbers are in `scripts/constants/mine.gd`. Settlements can't be founded within 3 hexes of it.
@@ -101,15 +138,18 @@ room for them.
 ## Winning
 Any of these wins the match. The numbers are in `scripts/constants/victory.gd`.
 
-- Have 60 citizens, and keep them for 5 more payouts.
-- Own 60 hexes, and keep them for 5 more payouts.
+- Have 40 citizens, and keep them for 5 more payouts.
+- Own 40 hexes, and keep them for 5 more payouts.
 - Be the only country with a settlement or a settler left.
 - After 45 minutes, whoever is closest to either target wins.
 
 ## Zombies
-When night falls a group of zombies appears near each settlement, on land nobody owns, and
-more keep arriving until morning. They walk to the nearest settlement and attack it. At 0 HP the settlement and its land are lost.
-Warriors attack zombies within range. All zombies die when day comes. Their numbers are
+On the first turn of a night a group of zombies appears near each settlement, on land nobody
+owns, and a smaller group arrives at the start of every later night turn. They appear
+between turns, so you can see them before you choose your moves. They walk to the nearest settlement and attack it. At 0 HP the settlement and its land are lost.
+Warriors and archers attack zombies within range (an archer reaches 2 hexes, a warrior 1), and
+fighters lean in or shoot arrows while they do. A zombie that is hit goes after whoever hit it and
+hits back, until that unit is more than `CHASE_RANGE` hexes away or can't be reached. All zombies die when day comes. Their numbers are
 in `scripts/constants/sprites/zombie.gd`.
 
 ## Turrets

@@ -12,6 +12,7 @@ var spending := 0.0  # and what they bought
 var tax := Economy.TAX_START  # share of their citizens' production, 0 to TAX_MAX
 var needs_met := 1.0  # the share of their needs citizens could afford last payout
 var reserves := PackedFloat32Array([0, 0, 0, 0])  # what their citizens have stored
+var shipping := 0.0  # gold their trade cost to move at the last payout
 var savings := Economy.STARTING_SAVINGS  # gold's worth their citizens can put into work buildings
 # What they charge on goods bought from each player, or Economy.EMBARGO.
 var tariffs := PackedFloat32Array([0, 0, 0, 0])

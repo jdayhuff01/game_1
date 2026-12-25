@@ -5,4 +5,3 @@ class_name ResourceTypes
 const NAMES := ["Oil", "Wood", "Stone", "Cows"]
 # Picture for each resource, in art/resources/ (same order).
 const ICONS := ["oil", "wood", "stone", "cow"]
-const COLLECT_INTERVAL := 30.0  # seconds between payouts

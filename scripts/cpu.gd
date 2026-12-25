@@ -49,14 +49,19 @@ func _lead_settlers(game: Game) -> void:
 		var here := Hex.cell_at(unit.pos)
 		var homes := _my_settlements(game)
 		# The first one settles straight away, wherever it is.
-		if (homes.is_empty() or _sites.get(id) == here) and game.can_found_settlement(here):
-			game._found(index, id)
-			_sites.erase(id)
-		elif unit.path.is_empty():
-			var site := _find_site(game, game.settlements[homes[0]].cell if not homes.is_empty() else here, here)
-			if site != Game.NO_JOB:
-				_sites[id] = site
-				game._order_move(index, [id], site)
+		if homes.is_empty():
+			game.queue_order(index, {"type": "found", "unit": id})
+			continue
+		# Otherwise walk to a good spot and settle there, as two orders in a row.
+		var site := _sites.get(id, Game.NO_JOB) as Vector2i
+		if site == Game.NO_JOB or not game.can_found_settlement(site):
+			site = _find_site(game, game.settlements[homes[0]].cell, here)
+		if site == Game.NO_JOB:
+			continue
+		_sites[id] = site
+		if site != here:
+			game.queue_order(index, {"type": "move", "units": [id], "target": site})
+		game.queue_order(index, {"type": "found", "unit": id})
 
 
 ## The reachable place near "middle" with the most kinds of terrain around it.
@@ -84,20 +89,23 @@ func _spend(game: Game) -> void:
 	var homes := _my_settlements(game)
 	var settlers := 0
 	var warriors := 0
+	var archers := 0
 	for unit in game.units.values():
 		if unit.owner == index:
 			settlers += int(unit.type == "settler")
 			warriors += int(unit.type == "warrior")
+			archers += int(unit.type == "archer")
 	for id in homes:
 		settlers += int(game.settlements[id].training == "settler")
 		warriors += int(game.settlements[id].training == "warrior")
+		archers += int(game.settlements[id].training == "archer")
 
 	# A turret for each settlement comes first, to hold off the zombies.
 	var turrets := game.turrets.values().filter(func(turret): return turret.owner == index).size()
-	if turrets < homes.size() and me.can_afford(Turret.COST):
+	if turrets < homes.size() and game.available_gold(index) >= Turret.COST:
 		for cell in game.work_cells(homes[turrets]):
 			if game.can_build_on(index, cell) and not game.buildings.has(cell):
-				game._build_turret(index, cell)
+				game.queue_order(index, {"type": "turret", "cell": cell})
 				break
 		return
 	for id in homes:
@@ -105,12 +113,15 @@ func _spend(game: Game) -> void:
 			continue
 		if settlers == 0 and homes.size() < style.settlements:
 			# Save up for it rather than spending the gold on warriors.
-			if me.can_afford(game.train_cost(index, "settler")):
-				game._train(index, id, "settler")
+			if game.available_gold(index) >= game.train_cost(index, "settler"):
+				game.queue_order(index, {"type": "train", "settlement": id, "unit_type": "settler"})
 				settlers += 1
-		elif warriors < style.warriors and me.can_afford(Warrior.COST):
-			game._train(index, id, "warrior")
+		elif warriors < style.warriors and game.available_gold(index) >= Warrior.COST:
+			game.queue_order(index, {"type": "train", "settlement": id, "unit_type": "warrior"})
 			warriors += 1
+		elif archers < ceili(style.warriors / 2.0) and game.available_gold(index) >= Archer.COST:
+			game.queue_order(index, {"type": "train", "settlement": id, "unit_type": "archer"})
+			archers += 1
 
 
 func _my_settlements(game: Game) -> Array:

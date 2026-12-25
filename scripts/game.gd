@@ -15,8 +15,9 @@ var map: WorldMap
 var players: Array[Player] = []  # people first (index 0 is the host), then NPCs
 var starts: Array  # starting cell of each player
 var units := {}  # id -> {owner, type, pos, hp, path}
-var zombies := {}  # id -> {pos, hp, path, target}. The guest only gets pos and hp.
-var time_to_collect := ResourceTypes.COLLECT_INTERVAL  # seconds until the next payout
+var zombies := {}  # id -> {pos, hp, path, target, atk, chase, chase_cell}. The guest only gets pos, hp and atk.
+# "atk" is where it is hitting right now, or null. "chase" is the unit that hit it and
+# that it is going after, or -1.
 var settlements := {}  # id -> {owner, cell, hp, training, time_left}
 var clock := 0.0  # seconds since the match started
 var turrets := {}  # id -> {owner, cell, time_left, reload}, where time_left 0 means finished
@@ -30,7 +31,8 @@ var walls := {}  # id -> {owner, a, b, hp, time_left}; it stands on the edge bet
 ## Gold per unit of each resource, in the same order as ResourceTypes.NAMES.
 var prices := PackedFloat32Array([Economy.BASE_PRICE, Economy.BASE_PRICE, Economy.BASE_PRICE, Economy.BASE_PRICE])
 
-var buildings := {}  # cell -> true: the hexes with a work building
+var markets := {}  # cell -> level (1 to Marketplace.MAX_LEVEL): the hexes with a marketplace
+var buildings := {}  # cell -> level (1 to WorkBuildings.MAX_LEVEL): the hexes with a work building
 
 ## What changed hands at the last payout, as [seller, buyer, resource, amount]
 ## (MINE for the gold mine, WORLD for the outside world), and how many payouts there have been. Both are sent to guests.
@@ -51,12 +53,21 @@ var win_reason := ""
 ## For each player, how many payouts in a row they've held [population, territory].
 var held: Array = []
 
+## Turns: everyone plans at once, then the turn plays out. Orders are only taken
+## while planning, and nothing moves until the turn is played.
+var turn := 1
+var resolving := false  # true while the turn plays out
+var plan_time_left := TurnSettings.PLAN_TIME
+var action_time := 0.0  # game seconds the action phase has run
+var orders: Array = []  # per player: the orders they have given this turn, in order
+var _running: Array = []  # host only: the move each player's list is waiting on
+
+var done: Array = []  # for each player, whether they have finished planning (computer countries always have)
+
 var _next_id := 1
-var _cpu_timer := 0.0
 var _growth := {}  # settlement id -> the part of a citizen gained (+) or lost (-) so far
 var _snapshot_timer := 0.0
 var _was_night := false  # to notice the moment night falls
-var _spawn_progress := 0.0  # builds up at SPAWN_RATE; each whole 1 is a zombie
 
 
 ## "ids" has one network id per player, with 0 standing for an NPC.
@@ -71,6 +82,10 @@ func setup(tile_values: Array, start_cells: Array, ids: Array) -> void:
 			cpus.append(CpuPlayer.new(i, CpuSettings.PERSONALITIES[cpus.size() % CpuSettings.PERSONALITIES.size()]))
 	for i in players.size():
 		held.append([0, 0])
+		orders.append([])
+		_running.append(null)
+	done.resize(players.size())
+	done.fill(false)
 	if multiplayer.is_server():
 		# Only players with a starting cell begin with units.
 		for i in starts.size():
@@ -82,6 +97,7 @@ func setup(tile_values: Array, start_cells: Array, ids: Array) -> void:
 					beside = cell
 					break
 			_spawn_unit(i, "warrior", beside)
+		_start_planning()  # the first turn, once everyone has something to give orders to
 
 
 ## Which player is sitting at this computer.
@@ -190,9 +206,100 @@ func production_of(player: int) -> PackedFloat32Array:
 	return total
 
 
+## 0 if there is no work building on the hex.
+func building_level(cell: Vector2i) -> int:
+	return buildings.get(cell, 0)
+
+
+## Whether a player could build, or improve, a work building on a hex: it must be
+## theirs, free of settlements and turrets, and not already at the top level.
+func can_upgrade(player: int, cell: Vector2i) -> bool:
+	return can_build_on(player, cell) and not markets.has(cell) and building_level(cell) < WorkBuildings.MAX_LEVEL
+
+
+## 0 if there is no marketplace on the hex.
+func market_level(cell: Vector2i) -> int:
+	return markets.get(cell, 0)
+
+
+## Whether a player could build, or improve, a marketplace on a hex: theirs, free,
+## and without a work building (a marketplace takes the hex off the workers).
+func can_upgrade_market(player: int, cell: Vector2i) -> bool:
+	return can_build_on(player, cell) and not buildings.has(cell) and market_level(cell) < Marketplace.MAX_LEVEL
+
+
+func market_upgrade_cost(cell: Vector2i) -> int:
+	return Marketplace.GOLD_COST[mini(market_level(cell) + 1, Marketplace.MAX_LEVEL)]
+
+
+## The share taken off a player's shipping costs by all their marketplaces.
+func trade_discount(player: int) -> float:
+	var keep := 1.0
+	for cell in markets:
+		if map.tile_at(cell).owner == player:
+			keep *= 1.0 - Marketplace.SHIPPING_DISCOUNT[markets[cell]]
+	return 1.0 - keep
+
+
+## The settlements goods leave from or arrive at: a country's, or the gold mine's hex.
+func _trade_ends(player: int) -> Array[Vector2i]:
+	var ends: Array[Vector2i] = []
+	if player == MINE:
+		ends.append(mine.cell)
+	else:
+		for settlement in settlements.values():
+			if settlement.owner == player:
+				ends.append(settlement.cell)
+	return ends
+
+
+## The hexes goods walk between two countries (or a country and the gold mine, MINE),
+## from one settlement to another, over land. It uses the nearest pair of settlements
+## that are connected. Empty if there is no way to get there.
+func trade_route(a: int, b: int) -> Array[Vector2i]:
+	var pairs := []
+	for from in _trade_ends(a):
+		for to in _trade_ends(b):
+			pairs.append([Hex.distance(from, to), from, to])
+	pairs.sort_custom(func(x, y): return x[0] < y[0])
+	for k in mini(pairs.size(), 4):  # an island's neighbours may not be reachable
+		var path := map.find_path(pairs[k][1], pairs[k][2])
+		if not path.is_empty() or pairs[k][1] == pairs[k][2]:
+			var route: Array[Vector2i] = [pairs[k][1]]
+			route.append_array(path)
+			return route
+	var none: Array[Vector2i] = []
+	return none
+
+
+## What it costs to move goods between two countries (or MINE), as a share of their
+## price. -1 if they can't get to each other.
+func shipping_rate(a: int, b: int) -> float:
+	var route := trade_route(a, b)
+	if route.is_empty():
+		return -1.0
+	var rate: float = (route.size() - 1) * Economy.SHIPPING_PER_HEX
+	for end in [a, b]:
+		if end >= 0:
+			rate *= 1.0 - trade_discount(end)
+	return rate
+
+
+## Workers whose hex has just been taken away look for work elsewhere.
+func _rehome_workers(cell: Vector2i) -> void:
+	for citizen in citizens.values():
+		if citizen.job == cell:
+			_choose_job(citizen)
+
+
+## What it costs a player, in gold, to take the hex's building up a level.
+func upgrade_cost(cell: Vector2i) -> int:
+	return WorkBuildings.GOLD_COST[mini(building_level(cell) + 1, WorkBuildings.MAX_LEVEL)]
+
+
 ## What one untaxed worker makes on a hex, counting any work building.
 func yields_at(cell: Vector2i) -> PackedFloat32Array:
-	return map.tile_at(cell).yields(buildings.has(cell))
+	return map.tile_at(cell).yields(building_level(cell))
 
 
 ## What a player's citizens use up each payout.
@@ -271,16 +378,40 @@ func run_market() -> Array:
 		lacking.append(short)
 		spare.append(extra)
 		accounts.append({"own": value_of(own), "earned": value_of(own), "cost": value_of(own), "duties": 0.0, "purchases": 0.0,
+				"shipping": 0.0,
 				"bought": PackedFloat32Array([0, 0, 0, 0]), "sold": PackedFloat32Array([0, 0, 0, 0]),
 				"to_mine": PackedFloat32Array([0, 0, 0, 0]),
 				"imported": PackedFloat32Array([0, 0, 0, 0])})
 
 	var shortage := lacking.duplicate(true)  # as it was before any trade
-	# The tariffs low enough for anyone to buy at, cheapest first.
+	# What moving goods costs between each pair of countries, and to the gold mine.
+	var ship := []
+	for buyer in players.size():
+		ship.append([])
+		for seller in players.size():
+			ship[buyer].append(0.0)
+	for first in players.size():
+		for second in range(first + 1, players.size()):
+			var rate := shipping_rate(first, second)
+			ship[first][second] = rate
+			ship[second][first] = rate
+	var mine_ship := []
+	for player in players.size():
+		mine_ship.append(shipping_rate(player, MINE))
+	# What a buyer pays over the price for goods from each seller: tariff plus
+	# shipping, or -1 if they can't trade at all (embargo, or no way to get there).
+	var landed := []
+	for buyer in players.size():
+		landed.append([])
+		for seller in players.size():
+			var open: bool = seller != buyer and trades_between(buyer, seller) and ship[buyer][seller] >= 0.0
+			landed[buyer].append(players[buyer].tariffs[seller] + ship[buyer][seller] if open else -1.0)
+	# The rates low enough for anyone to buy at, cheapest first.
 	var rates := []
-	for player in players:
-		for rate in player.tariffs:
-			if rate != Economy.EMBARGO and rival_share(rate) > 0.0 and not rates.has(rate):
+	for buyer in players.size():
+		for seller in players.size():
+			var rate: float = landed[buyer][seller]
+			if rate >= 0.0 and rival_share(rate) > 0.0 and not rates.has(rate):
 				rates.append(rate)
 	rates.sort()
 	for i in prices.size():
@@ -290,8 +421,7 @@ func run_market() -> Array:
 			var asked := {}  # seller -> total asked of it
 			for buyer in players.size():
 				var sellers := range(players.size()).filter(func(seller):
-					return seller != buyer and spare[seller][i] > 0.0 and trades_between(buyer, seller) \
-							and players[buyer].tariffs[seller] == rate)
+					return seller != buyer and spare[seller][i] > 0.0 and landed[buyer][seller] == rate)
 				var on_offer := 0.0
 				for seller in sellers:
 					on_offer += spare[seller][i]
@@ -319,25 +449,32 @@ func run_market() -> Array:
 				accounts[seller].sold[i] += amount
 				accounts[buyer].cost += amount * prices[i] * (1.0 + rate)
 				accounts[buyer].purchases += amount * prices[i] * (1.0 + rate)
-				accounts[buyer].duties += amount * prices[i] * rate
+				accounts[buyer].duties += amount * prices[i] * players[buyer].tariffs[seller]
+				accounts[buyer].shipping += amount * prices[i] * ship[buyer][seller]
 				accounts[seller].earned += amount * prices[i]
 				if amount > 0.0:
 					_flows.append([seller, buyer, i, amount])
 	# Last, the gold mine buys some of what is left, up to what it wants and can pay for.
+	# The seller pays to get it there.
 	var wanted := mine_demand()
 	var gold_left: float = mine.gold
 	var from_mine := PackedFloat32Array([0, 0, 0, 0])
 	for i in prices.size():
 		var on_offer := 0.0
 		for player in players.size():
-			on_offer += spare[player][i]
+			if mine_ship[player] >= 0.0:
+				on_offer += spare[player][i]
 		var amount := minf(minf(wanted.upkeep[i] + wanted.growth[i], on_offer), gold_left / prices[i])
 		if amount <= 0.0:
 			continue
 		for player in players.size():
+			if mine_ship[player] < 0.0:
+				continue
 			var part: float = amount * spare[player][i] / on_offer
 			if part > 0.0:
 				accounts[player].earned += part * prices[i]
+				accounts[player].cost += part * prices[i] * mine_ship[player]
+				accounts[player].shipping += part * prices[i] * mine_ship[player]
 				accounts[player].to_mine[i] += part
 				_flows.append([player, MINE, i, part])
 		from_mine[i] = amount
@@ -431,7 +568,7 @@ func work_cells(settlement_id: int) -> Array:
 	var settlement: Dictionary = settlements[settlement_id]
 	return Hex.area(settlement.cell, Settlement.CLAIM_RADIUS).filter(
 		func(cell): return map.in_bounds(cell) and map.is_land(cell) \
-				and map.tile_at(cell).owner == settlement.owner)
+				and map.tile_at(cell).owner == settlement.owner and not markets.has(cell))
 
 
 ## A settlement can't grow past the number of places there are to work.
@@ -454,31 +591,316 @@ func _claim(player: int, cells: Array[Vector2i]) -> void:
 			map.tile_at(cell).owner = player
 
 
-# --- Requests from players (run on the host) ---------------------------------
+# --- Orders --------------------------------------------------------------------
+# While planning, a request only adds an order to the player's list: nothing on
+# the board changes. When the action phase starts, every player's orders run in
+# the order they were given (all players at once). A move order holds up the ones
+# after it until its units have arrived.
+
+## Sent to the player it belongs to, whenever something happens that they should hear about.
+signal alert(text: String, cell: Variant)
+
+
+## Gold a player would have left if every queued order went ahead.
+func available_gold(player: int) -> float:
+	var total: float = players[player].gold
+	for order in orders[player]:
+		total -= order.cost
+	return total
+
+
+func has_order(player: int, type: String, key: String, value) -> bool:
+	for order in orders[player]:
+		if order.type == type and order.get(key) == value:
+			return true
+	return false
+
+
+## The level a building or marketplace on the hex will have once the queued orders are done.
+func pending_level(player: int, cell: Vector2i, type: String) -> int:
+	var level := building_level(cell) if type == "upgrade" else market_level(cell)
+	for order in orders[player]:
+		if order.type == type and order.cell == cell:
+			level += 1
+	return level
+
+
+func order_cost(player: int, order: Dictionary) -> int:
+	match order.type:
+		"train":
+			return train_cost(player, order.unit_type)
+		"turret":
+			return Turret.COST
+		"upgrade":
+			return WorkBuildings.GOLD_COST[mini(pending_level(player, order.cell, "upgrade") + 1, WorkBuildings.MAX_LEVEL)]
+		"market":
+			return Marketplace.GOLD_COST[mini(pending_level(player, order.cell, "market") + 1, Marketplace.MAX_LEVEL)]
+		"wall":
+			return Walls.COST
+	return 0
+
+
+## Where a unit will be once the orders given so far are done (for founding a settlement there).
+func planned_cell(player: int, unit_id: int) -> Vector2i:
+	for i in range(orders[player].size() - 1, -1, -1):
+		var order: Dictionary = orders[player][i]
+		if order.type == "move" and order.goals.has(unit_id):
+			return order.goals[unit_id]
+	return Hex.cell_at(units[unit_id].pos)
+
+
+func order_text(order: Dictionary) -> String:
+	match order.type:
+		"move":
+			return "Move %s to %s" % ["1 unit" if order.units.size() == 1 else "%d units" % order.units.size(), _cell_text(order.target)]
+		"found":
+			return "Found a settlement"
+		"train":
+			return "Train a %s" % order.unit_type
+		"turret":
+			return "Build a turret"
+		"upgrade":
+			return "%s, level %d" % [WorkBuildings.NAMES[map.terrain_at(order.cell)], order.level]
+		"market":
+			return "Marketplace, level %d" % order.level
+		"demolish":
+			return "Demolish a turret"
+		"wall":
+			return "Build a wall"
+	return order.type
+
+
+func _cell_text(cell: Vector2i) -> String:
+	return "(%d, %d)" % [cell.x, cell.y]
+
+
+## Why an order isn't allowed right now, or "" if it is.
+func _check_order(player: int, order: Dictionary) -> String:
+	match order.type:
+		"move":
+			if order.units.is_empty():
+				return "No units to move."
+			if not map.in_bounds(order.target) or not map.is_land(order.target):
+				return "Units can only move over land."
+		"found":
+			if not units.has(order.unit) or units[order.unit].owner != player or units[order.unit].type != "settler":
+				return "Only your settlers can found a settlement."
+			if has_order(player, "found", "unit", order.unit):
+				return "That settler already has a settlement planned."
+			var here := planned_cell(player, order.unit)
+			if not can_found_settlement(here):
+				return "A settlement can't be founded there."
+			for other in orders[player]:
+				if other.type == "found" and Hex.distance(planned_cell(player, other.unit), here) < Settlement.MIN_DISTANCE:
+					return "That's too close to another settlement you have planned."
+			order.cell = here
+		"train":
+			if not settlements.has(order.settlement) or settlements[order.settlement].owner != player \
+					or not Units.TYPES.has(order.unit_type):
+				return "Nothing to train there."
+			if settlements[order.settlement].training != "" or has_order(player, "train", "settlement", order.settlement):
+				return "That settlement is already training something."
+		"turret":
+			if not can_build_on(player, order.cell):
+				return "You can't build there."
+			if has_order(player, "turret", "cell", order.cell):
+				return "A turret is already planned there."
+		"upgrade":
+			if not can_upgrade(player, order.cell) or has_order(player, "turret", "cell", order.cell) \
+					or has_order(player, "market", "cell", order.cell) \
+					or pending_level(player, order.cell, "upgrade") >= WorkBuildings.MAX_LEVEL:
+				return "You can't build that there."
+			order.level = pending_level(player, order.cell, "upgrade") + 1
+		"market":
+			if not can_upgrade_market(player, order.cell) or has_order(player, "turret", "cell", order.cell) \
+					or has_order(player, "upgrade", "cell", order.cell) \
+					or pending_level(player, order.cell, "market") >= Marketplace.MAX_LEVEL:
+				return "You can't build that there."
+			order.level = pending_level(player, order.cell, "market") + 1
+		"demolish":
+			if not turrets.has(order.turret) or turrets[order.turret].owner != player \
+					or has_order(player, "demolish", "turret", order.turret):
+				return "There is no turret of yours to demolish."
+		"wall":
+			if not can_build_wall(player, order.a, order.b):
+				return "You can't build a wall there."
+			for other in orders[player]:
+				if other.type == "wall" and ((other.a == order.a and other.b == order.b) or (other.a == order.b and other.b == order.a)):
+					return "A wall is already planned there."
+		_:
+			return "Unknown order."
+	return ""
+
+
+## Adds an order to a player's list. Returns "" if it was added, or says why not.
+func queue_order(player: int, order: Dictionary) -> String:
+	var problem := ""
+	if player < 0 or player >= players.size():
+		return "Not a player."
+	if resolving:
+		problem = "Orders can only be given while planning."
+	elif winner >= 0:
+		problem = "The match is over."
+	else:
+		problem = _check_order(player, order)
+	if problem == "":
+		order.cost = order_cost(player, order)
+		if order.cost > available_gold(player):
+			problem = "Not enough gold for that on top of your other orders."
+	if problem != "":
+		_notify(player, problem, null)
+		return problem
+	if order.type == "move":
+		order.goals = _move_goals(order.units, order.target)
+	order.state = "queued"
+	orders[player].append(order)
+	_send_orders(player)
+	return ""
+
 
 @rpc("any_peer", "call_local", "reliable")
 func request_move(unit_ids: Array, target: Vector2i) -> void:
-	_order_move(_sender_index(), unit_ids, target)
+	var player := _sender_index()
+	if player < 0:
+		return
+	var mine := unit_ids.filter(func(id): return units.has(id) and units[id].owner == player)
+	queue_order(player, {"type": "move", "units": mine, "target": target})
+
+
+@rpc("any_peer", "call_local", "reliable")
+func request_found_settlement(unit_id: int) -> void:
+	queue_order(_sender_index(), {"type": "found", "unit": unit_id})
+
+
+@rpc("any_peer", "call_local", "reliable")
+func request_train(settlement_id: int, type: String) -> void:
+	queue_order(_sender_index(), {"type": "train", "settlement": settlement_id, "unit_type": type})
+
+
+@rpc("any_peer", "call_local", "reliable")
+func request_build_turret(cell: Vector2i) -> void:
+	queue_order(_sender_index(), {"type": "turret", "cell": cell})
+
+
+## Pay gold to build a work building, or to take it up a level.
+@rpc("any_peer", "call_local", "reliable")
+func request_upgrade_building(cell: Vector2i) -> void:
+	queue_order(_sender_index(), {"type": "upgrade", "cell": cell})
+
+
+## Pay gold to build a marketplace, or to take it up a level.
+@rpc("any_peer", "call_local", "reliable")
+func request_upgrade_market(cell: Vector2i) -> void:
+	queue_order(_sender_index(), {"type": "market", "cell": cell})
+
+
+@rpc("any_peer", "call_local", "reliable")
+func request_demolish_turret(turret_id: int) -> void:
+	queue_order(_sender_index(), {"type": "demolish", "turret": turret_id})
+
+
+@rpc("any_peer", "call_local", "reliable")
+func request_build_wall(a: Vector2i, b: Vector2i) -> void:
+	queue_order(_sender_index(), {"type": "wall", "a": a, "b": b})
+
+
+@rpc("any_peer", "call_local", "reliable")
+func request_cancel_order(index: int) -> void:
+	var player := _sender_index()
+	if player < 0 or resolving or index < 0 or index >= orders[player].size():
+		return
+	orders[player].remove_at(index)
+	_send_orders(player)
+
+
+## Moves an order one place earlier (-1) or later (+1) in the list.
+@rpc("any_peer", "call_local", "reliable")
+func request_shift_order(index: int, direction: int) -> void:
+	var player := _sender_index()
+	var other := index + direction
+	if player < 0 or resolving or index < 0 or other < 0 or index >= orders[player].size() or other >= orders[player].size():
+		return
+	var moved: Dictionary = orders[player][index]
+	orders[player][index] = orders[player][other]
+	orders[player][other] = moved
+	_send_orders(player)
+
+
+## Throws away every order, and lets the costs go back to your gold.
+@rpc("any_peer", "call_local", "reliable")
+func request_clear_orders() -> void:
+	var player := _sender_index()
+	if player >= 0 and not resolving:
+		orders[player] = []
+		_send_orders(player)
+
+
+## Click Done (or click again to take it back) while planning.
+@rpc("any_peer", "call_local", "reliable")
+func request_set_done(value: bool) -> void:
+	var player := _sender_index()
+	if player >= 0 and not resolving:
+		done[player] = value
+
+
+## Guests only hear about their own orders. The host reads its own straight from the list.
+func _send_orders(player: int) -> void:
+	var peer: int = players[player].peer_id
+	if peer != 0 and peer != multiplayer.get_unique_id():
+		receive_orders.rpc_id(peer, orders[player])
+
+
+@rpc("authority", "call_remote", "reliable")
+func receive_orders(list: Array) -> void:
+	var me := my_index()
+	if me >= 0:
+		orders[me] = list
+
+
+func _notify(player: int, text: String, cell = null) -> void:
+	if player < 0 or players[player].is_npc():
+		return
+	var peer: int = players[player].peer_id
+	if peer == multiplayer.get_unique_id():
+		alert.emit(text, cell)
+	else:
+		receive_alert.rpc_id(peer, text, cell)
+
+
+@rpc("authority", "call_remote", "reliable")
+func receive_alert(text: String, cell) -> void:
+	alert.emit(text, cell)
+
+
+# --- Carrying the orders out (host only) --------------------------------------
+
+## Where each unit of a group is sent. A group gathers around the clicked hex, so they don't stack.
+func _move_goals(unit_ids: Array, target: Vector2i) -> Dictionary:
+	var goals := Hex.area(target, 2).filter(map.is_land)
+	var result := {}
+	var slot := 0
+	for id in unit_ids:
+		if units.has(id) and not goals.is_empty():
+			result[id] = goals[slot % goals.size()]
+			slot += 1
+	return result
 
 
 func _order_move(player: int, unit_ids: Array, target: Vector2i) -> void:
 	if player < 0 or not map.is_land(target):
 		return
-	# A group gathers around the clicked hex, so they don't stack.
-	var goals := Hex.area(target, 2).filter(map.is_land)
+	var goals := _move_goals(unit_ids, target)
 	var blocked := _edges_blocked_for(player)
-	var slot := 0
-	for id in unit_ids:
-		if not units.has(id) or units[id].owner != player:
+	for id in goals:
+		if units[id].owner != player:
 			continue
-		var goal: Vector2i = goals[slot % goals.size()]
+		var goal: Vector2i = goals[id]
 		var from := _walking_from(units[id].pos)
 		var path := map.find_path(from, goal, blocked)
 		# An empty path to our own cell just means "stop in the middle of it".
 		if path.is_empty() and goal == from:
 			path = [goal]
 		units[id].path = path
-		slot += 1
 
 
 ## The hex a route should start from. A unit cutting a corner can be just over
@@ -493,18 +915,102 @@ func _walking_from(pos: Vector2) -> Vector2i:
 	return cell
 
 
-@rpc("any_peer", "call_local", "reliable")
-func request_found_settlement(unit_id: int) -> void:
-	_found(_sender_index(), unit_id)
+## The action phase begins: nobody has started on their list yet.
+func _begin_action() -> void:
+	resolving = true
+	action_time = 0.0
+	for i in players.size():
+		_running[i] = null
+		for order in orders[i]:
+			order.state = "queued"
+		_send_orders(i)
 
 
-func _found(player: int, unit_id: int) -> void:
+## Each step: finish the move a player is waiting on, then start their next orders.
+func _run_orders() -> void:
+	for player in players.size():
+		var running = _running[player]
+		if running != null:
+			var walking: bool = running.units.any(func(id): return units.has(id) and not units[id].path.is_empty())
+			if walking:
+				continue
+			running.state = "done"
+			_running[player] = null
+			if running.units.any(func(id): return units.has(id)):
+				_notify(player, "Your units arrived at %s" % _cell_text(running.target), running.target)
+			_send_orders(player)
+		while _running[player] == null:
+			var next = null
+			for order in orders[player]:
+				if order.state == "queued":
+					next = order
+					break
+			if next == null:
+				break
+			_start_order(player, next)
+			_send_orders(player)
+
+
+func _start_order(player: int, order: Dictionary) -> void:
+	var ok := true
+	match order.type:
+		"move":
+			_order_move(player, order.units, order.target)
+			if order.units.any(func(id): return units.has(id) and not units[id].path.is_empty()):
+				order.state = "running"
+				_running[player] = order
+				return
+			ok = false
+		"found":
+			ok = _found(player, order.unit)
+			if ok:
+				_notify(player, "Settlement founded at %s" % _cell_text(order.cell), order.cell)
+		"train":
+			ok = _train(player, order.settlement, order.unit_type)
+		"turret":
+			ok = _build_turret(player, order.cell)
+		"upgrade":
+			ok = _upgrade_building(player, order.cell)
+			if ok:
+				_notify(player, "Built: %s" % order_text(order), order.cell)
+		"market":
+			ok = _upgrade_market(player, order.cell)
+			if ok:
+				_notify(player, "Built: %s" % order_text(order), order.cell)
+		"demolish":
+			ok = _demolish_turret(player, order.turret)
+			if ok:
+				_notify(player, "Turret demolished", null)
+		"wall":
+			ok = _build_wall(player, order.a, order.b)
+	order.state = "done" if ok else "failed"
+	if not ok:
+		_notify(player, "Couldn't carry out: %s" % order_text(order), null)
+
+
+## True once nothing is left to see: every list is finished, nothing is walking, building or swinging.
+func _action_idle() -> bool:
+	for player in players.size():
+		if _running[player] != null or orders[player].any(func(order): return order.state == "queued"):
+			return false
+	if units.values().any(func(unit): return not unit.path.is_empty() or unit.atk != null):
+		return false
+	if zombies.values().any(func(zombie): return zombie.atk != null) or not bullets.is_empty():
+		return false
+	if settlements.values().any(func(settlement): return settlement.training != ""):
+		return false
+	if turrets.values().any(func(turret): return turret.time_left > 0.0):
+		return false
+	return not walls.values().any(func(wall): return wall.time_left > 0.0)
+
+
+func _found(player: int, unit_id: int) -> bool:
 	if not units.has(unit_id):
-		return
+		return false
 	var unit: Dictionary = units[unit_id]
 	var cell := Hex.cell_at(unit.pos)
 	if unit.owner != player or unit.type != "settler" or not can_found_settlement(cell):
-		return
+		return false
 	var settlement_id := _take_id()
 	settlements[settlement_id] = {"owner": player, "cell": cell, "hp": Settlement.HP, "training": "", "time_left": 0.0}
 	_claim(player, Hex.area(cell, Settlement.CLAIM_RADIUS))
@@ -512,74 +1018,91 @@ func _found(player: int, unit_id: int) -> void:
 		_spawn_citizen(settlement_id)
 	units.erase(unit_id)
 	_retarget_zombies()
+	return true
 
 
-@rpc("any_peer", "call_local", "reliable")
-func request_train(settlement_id: int, type: String) -> void:
-	_train(_sender_index(), settlement_id, type)
-
-
-func _train(player: int, settlement_id: int, type: String) -> void:
+func _train(player: int, settlement_id: int, type: String) -> bool:
 	if not settlements.has(settlement_id) or not Units.TYPES.has(type):
-		return
+		return false
 	var settlement: Dictionary = settlements[settlement_id]
 	var info: GDScript = Units.TYPES[type]
 	if settlement.owner != player or settlement.training != "":
-		return
+		return false
 	var cost := train_cost(player, type)
 	if not players[player].can_afford(cost):
-		return
+		return false
 	players[player].pay(cost)
 	settlement.training = type
 	settlement.time_left = info.TRAIN_TIME
+	return true
 
 
-@rpc("any_peer", "call_local", "reliable")
-func request_build_turret(cell: Vector2i) -> void:
-	_build_turret(_sender_index(), cell)
-
-
-func _build_turret(player: int, cell: Vector2i) -> void:
+func _build_turret(player: int, cell: Vector2i) -> bool:
 	if player < 0 or not can_build_on(player, cell) or not players[player].can_afford(Turret.COST):
-		return
+		return false
 	players[player].pay(Turret.COST)
 	buildings.erase(cell)  # a turret takes the place of any work building
+	markets.erase(cell)  # or marketplace
 	turrets[_take_id()] = {"owner": player, "cell": cell, "time_left": Turret.TRAIN_TIME, "reload": 0.0}
+	return true
 
 
-@rpc("any_peer", "call_local", "reliable")
-func request_demolish_turret(turret_id: int) -> void:
-	_demolish_turret(_sender_index(), turret_id)
+func _upgrade_building(player: int, cell: Vector2i) -> bool:
+	if player < 0 or not map.in_bounds(cell) or not can_upgrade(player, cell):
+		return false
+	var cost := upgrade_cost(cell)
+	if not players[player].can_afford(cost):
+		return false
+	players[player].pay(cost)
+	buildings[cell] = building_level(cell) + 1
+	for id in settlements:
+		if settlements[id].owner == player and work_cells(id).has(cell):
+			_staff_building(cell, id)
+			break
+	return true
+
+
+func _upgrade_market(player: int, cell: Vector2i) -> bool:
+	if player < 0 or not map.in_bounds(cell) or not can_upgrade_market(player, cell):
+		return false
+	var cost := market_upgrade_cost(cell)
+	if not players[player].can_afford(cost):
+		return false
+	players[player].pay(cost)
+	markets[cell] = market_level(cell) + 1
+	if markets[cell] == 1:
+		_rehome_workers(cell)
+	return true
 
 
 ## The owner can pull a turret down for a quarter of what it cost.
-func _demolish_turret(player: int, turret_id: int) -> void:
+func _demolish_turret(player: int, turret_id: int) -> bool:
 	if player < 0 or not turrets.has(turret_id) or turrets[turret_id].owner != player:
-		return
+		return false
 	turrets.erase(turret_id)
 	players[player].gold += Turret.COST * Turret.REFUND
+	return true
 
 
-@rpc("any_peer", "call_local", "reliable")
-func request_build_wall(a: Vector2i, b: Vector2i) -> void:
-	var player := _sender_index()
+func _build_wall(player: int, a: Vector2i, b: Vector2i) -> bool:
 	if player < 0 or not can_build_wall(player, a, b) or not players[player].can_afford(Walls.COST):
-		return
+		return false
 	players[player].pay(Walls.COST)
-	walls[_take_id()] = {"owner": player, "a": a, "b": b, "hp": float(Walls.HP), "time_left": Walls.BUILD_TIME}
+	walls[_take_id()] = {"owner": player, "a": a, "b": b, "hp": float(Walls.HP), "time_left": float(Walls.BUILD_TIME)}
+	return true
 
 
 @rpc("any_peer", "call_local", "reliable")
 func request_set_tax(rate: float) -> void:
 	var player := _sender_index()
-	if player >= 0:
+	if player >= 0 and not resolving:
 		players[player].tax = clampf(rate, 0.0, Economy.TAX_MAX)
 
 
 @rpc("any_peer", "call_local", "reliable")
 func request_set_tariff(rival: int, rate: float) -> void:
 	var player := _sender_index()
-	if player < 0 or rival == player or rival < 0 or rival >= players.size():
+	if resolving or player < 0 or rival == player or rival < 0 or rival >= players.size():
 		return
 	players[player].tariffs[rival] = Economy.EMBARGO if rate == Economy.EMBARGO \
 			else clampf(rate, 0.0, Economy.TARIFF_MAX)
@@ -597,25 +1120,70 @@ func _physics_process(delta: float) -> void:
 		return
 	# Once someone has won, everything stops where it is.
 	if winner < 0:
-		clock += delta
-		_run_walls(delta)
-		_move_units(delta)
-		_spawn_zombies(delta)
-		_run_zombies(delta)
-		_run_citizens(delta)
-		_run_bullets(delta)
-		_fight(delta)
-		_run_settlements(delta)
-		_run_turrets(delta)
-		_run_cpus(delta)
-		_collect(delta)
-		_check_last_standing()
-		_check_time_limit()
+		_run_citizens(delta)  # cosmetic, so they stroll even while players are planning
+		_run_turn(delta)
 
 	_snapshot_timer += delta
 	if _snapshot_timer >= SNAPSHOT_INTERVAL and multiplayer.get_peers().size() > 0:
 		_snapshot_timer = 0.0
 		receive_state.rpc(_pack_state())
+
+
+## While planning, the clock runs down until everyone is done (or it hits zero).
+## Then the turn plays out for TURN_LENGTH seconds of game time.
+func _run_turn(delta: float) -> void:
+	if resolving:
+		# The action phase is played faster than real time, and ends once nothing is left moving.
+		var step := delta * TurnSettings.ACTION_SPEED
+		_simulate(step)
+		action_time += step
+		var least := TurnSettings.MIN_ACTION_QUIET if zombies.is_empty() else TurnSettings.MIN_ACTION_ZOMBIES
+		if winner < 0 and (action_time >= TurnSettings.MAX_ACTION or (action_time >= least and _action_idle())):
+			# Day and night, and the time limit, count whole turns however short this one was.
+			clock += maxf(TurnSettings.TURN_LENGTH - action_time, 0.0)
+			_pay_out()  # trading happens as each turn ends
+			turn += 1
+			_start_planning()
+		return
+	plan_time_left -= delta
+	if plan_time_left <= 0.0 or not done.has(false):
+		_begin_action()
+
+
+## A new turn begins.
+func _start_planning() -> void:
+	resolving = false
+	# Nobody is swinging while players plan.
+	for unit in units.values():
+		unit.atk = null
+	for zombie in zombies.values():
+		zombie.atk = null
+	plan_time_left = TurnSettings.PLAN_TIME
+	for i in players.size():
+		done[i] = players[i].is_npc()
+	for i in players.size():
+		orders[i] = []
+		_running[i] = null
+		_send_orders(i)
+	_spawn_zombies()
+	# The computer's countries choose their moves for the turn straight away.
+	for cpu in cpus:
+		cpu.think(self)
+
+
+## Everything that happens as game time passes.
+func _simulate(delta: float) -> void:
+	clock += delta
+	_run_orders()
+	_run_walls(delta)
+	_move_units(delta)
+	_run_zombies(delta)
+	_run_bullets(delta)
+	_fight(delta)
+	_run_settlements(delta)
+	_run_turrets(delta)
+	_check_last_standing()
+	_check_time_limit()
 
 
 # --- Winning (checked on the host) -------------------------------------------
@@ -695,15 +1263,6 @@ func _check_time_limit() -> void:
 			_win(_leader(everyone), "closest to a target when time ran out")
 
 
-func _run_cpus(delta: float) -> void:
-	_cpu_timer -= delta
-	if _cpu_timer > 0.0:
-		return
-	_cpu_timer = CpuSettings.THINK_INTERVAL
-	for cpu in cpus:
-		cpu.think(self)
-
-
 func _move_units(delta: float) -> void:
 	for unit in units.values():
 		if unit.path.is_empty():
@@ -739,26 +1298,43 @@ func _run_walls(delta: float) -> void:
 		if wall.time_left > 0.0:
 			wall.time_left = maxf(wall.time_left - delta, 0.0)
 			if wall.time_left <= 0.0:
+				_notify(wall.owner, "A wall is finished", (Hex.center(wall.a) + Hex.center(wall.b)) / 2.0)
 				_retarget_zombies()  # their routes may now be blocked
 
 
 func _fight(delta: float) -> void:
-	for unit in units.values():
-		var damage: float = Units.TYPES[unit.type].DAMAGE
-		if damage <= 0.0:
+	for id in units:
+		var unit: Dictionary = units[id]
+		unit.atk = null
+		var info: GDScript = Units.TYPES[unit.type]
+		if info.DAMAGE <= 0.0:
 			continue
-		var target_found := false
+		# Enemy units come first, then zombies; the nearest one in reach.
+		var best_unit := {}
+		var best: float = info.ATTACK_RANGE
 		for other in units.values():
-			if other.owner != unit.owner and unit.pos.distance_to(other.pos) <= Units.TYPES[unit.type].ATTACK_RANGE:
-				other.hp -= damage * delta
-				target_found = true
-				break  # one target at a time
-		if target_found:
+			var distance: float = unit.pos.distance_to(other.pos)
+			if other.owner != unit.owner and distance <= best:
+				best_unit = other
+				best = distance
+		if not best_unit.is_empty():
+			best_unit.hp -= info.DAMAGE * delta
+			unit.atk = best_unit.pos
 			continue
-		for zombie in zombies.values():
-			if unit.pos.distance_to(zombie.pos) <= Units.TYPES[unit.type].ATTACK_RANGE:
-				zombie.hp -= damage * delta
-				break
+		var best_zombie := -1
+		best = info.ATTACK_RANGE
+		for zombie_id in zombies:
+			var distance: float = unit.pos.distance_to(zombies[zombie_id].pos)
+			if distance <= best:
+				best_zombie = zombie_id
+				best = distance
+		if best_zombie >= 0:
+			var zombie: Dictionary = zombies[best_zombie]
+			zombie.hp -= info.DAMAGE * delta
+			unit.atk = zombie.pos
+			# A zombie that is hit turns on whoever hit it, unless it is already after someone.
+			if not units.has(zombie.chase):
+				zombie.chase = id
 	# Remove the dead after everyone has swung, so neither side gets to hit first.
 	for id in units.keys():
 		if units[id].hp <= 0.0:
@@ -835,6 +1411,7 @@ func _feed_citizens(player: int, account: Dictionary) -> void:
 	owner.income = 0.0
 	owner.sales = account.earned - account.own
 	owner.spending = account.cost - account.own
+	owner.shipping = account.shipping
 	var people := population_of(player)
 	if people == 0:
 		return
@@ -950,36 +1527,85 @@ func _settle_accounts(player: int, account: Dictionary) -> void:
 		owner.reserves[i] = minf(owner.reserves[i], needs[i] * Economy.RESERVE_PAYOUTS)
 
 
-## Citizens put up at most one work building each payout, on the hex where it
-## would earn most, if their settlement doesn't already have room in buildings
-## for everyone.
+## Citizens with enough savings pay for one thing per payout. First, if their
+## settlement hasn't got buildings enough for everyone to work in, a new one where it
+## would earn most. Otherwise whichever pays back best: improving a building someone
+## works in, or a marketplace (which pays back in cheaper shipping).
 func _build_for_citizens(player: int) -> void:
-	if players[player].savings < WorkBuildings.COST:
+	var savings: float = players[player].savings
+	if savings < minf(WorkBuildings.SAVINGS_COST[1], Marketplace.SAVINGS_COST[1]):
 		return
 	var best := NO_JOB
-	var best_value := 0.0
+	var best_score := 0.0
 	var home := -1
+	var best_upgrade := NO_JOB
+	var best_upgrade_score := 0.0
+	var best_market := NO_JOB
+	var best_market_score := 0.0
+	var paid: float = players[player].shipping  # what moving goods cost them last payout
 	for id in settlements:
 		if settlements[id].owner != player:
 			continue
 		var cells := work_cells(id)
-		if cells.filter(func(cell): return buildings.has(cell)).size() * Citizen.PER_HEX >= citizens_of(id).size():
-			continue
+		var housed := cells.filter(func(cell): return buildings.has(cell)).size() * Citizen.PER_HEX >= citizens_of(id).size()
 		for cell in cells:
-			if buildings.has(cell) or cell == settlements[id].cell or turret_at(cell) >= 0:
+			if cell == settlements[id].cell or turret_at(cell) >= 0:
 				continue
-			var value := value_of(map.tile_at(cell).yields(true))
-			if value > best_value:
-				best = cell
-				best_value = value
-				home = id
-	if best == NO_JOB:
-		return
-	players[player].savings -= WorkBuildings.COST
-	buildings[best] = true
-	# Those without a building to work in move over.
-	for citizen in citizens_of(home):
-		if workers_on(best) >= Citizen.PER_HEX:
+			var level := building_level(cell)
+			var tile := map.tile_at(cell)
+			if level == 0 and paid > 0.0 and Marketplace.SAVINGS_COST[1] <= savings:
+				# A first marketplace here: the shipping it would save, less what the hex makes now.
+				var net: float = paid * Marketplace.SHIPPING_DISCOUNT[1] \
+						- value_of(yields_at(cell)) * workers_on(cell)
+				var score: float = net / Marketplace.SAVINGS_COST[1]
+				if score > best_market_score:
+					best_market = cell
+					best_market_score = score
+			if level >= WorkBuildings.MAX_LEVEL or WorkBuildings.SAVINGS_COST[level + 1] > savings:
+				continue
+			var gain := value_of(tile.yields(level + 1)) - value_of(tile.yields(level))
+			if level == 0:
+				if not housed and gain > best_score:
+					best = cell
+					best_score = gain
+					home = id
+			else:
+				# Worth more the more workers it has, and the less it costs.
+				var score: float = gain * workers_on(cell) / WorkBuildings.SAVINGS_COST[level + 1]
+				if score > best_upgrade_score:
+					best_upgrade = cell
+					best_upgrade_score = score
+	# Improving a marketplace they have already got.
+	if paid > 0.0:
+		for cell in markets:
+			var level: int = markets[cell]
+			if map.tile_at(cell).owner != player or level >= Marketplace.MAX_LEVEL \
+					or Marketplace.SAVINGS_COST[level + 1] > savings:
+				continue
+			var kept: float = (1.0 - Marketplace.SHIPPING_DISCOUNT[level + 1]) / (1.0 - Marketplace.SHIPPING_DISCOUNT[level])
+			var score: float = paid * (1.0 - kept) / Marketplace.SAVINGS_COST[level + 1]
+			if score > best_market_score:
+				best_market = cell
+				best_market_score = score
+	if best != NO_JOB:
+		players[player].savings -= WorkBuildings.SAVINGS_COST[1]
+		buildings[best] = 1
+		_staff_building(best, home)
+	elif best_market != NO_JOB and best_market_score > best_upgrade_score:
+		var level := market_level(best_market)
+		players[player].savings -= Marketplace.SAVINGS_COST[level + 1]
+		markets[best_market] = level + 1
+		if level == 0:
+			_rehome_workers(best_market)
+	elif best_upgrade != NO_JOB:
+		players[player].savings -= WorkBuildings.SAVINGS_COST[building_level(best_upgrade) + 1]
+		buildings[best_upgrade] += 1
+
+
+## Citizens of a settlement who are working somewhere without a building move over to a new one.
+func _staff_building(cell: Vector2i, settlement_id: int) -> void:
+	for citizen in citizens_of(settlement_id):
+		if workers_on(cell) >= Citizen.PER_HEX:
 			break
 		if not buildings.has(citizen.job):
 			_choose_job(citizen)
@@ -1009,24 +1635,18 @@ func _stroll_goal(citizen: Dictionary) -> Vector2:
 
 # --- Zombies (host only) -----------------------------------------------------
 
-## A burst of zombies when night falls, then a steady stream until morning,
-## when any still alive die.
-func _spawn_zombies(delta: float) -> void:
+## Called as each new turn begins, so players see the zombies before they choose
+## their moves. A group arrives when night falls, then a smaller one every night
+## turn. At dawn any still alive die.
+func _spawn_zombies() -> void:
 	if not is_night():
 		_was_night = false
 		zombies.clear()
 		return
-	var count := 0  # how many to add near each settlement right now
+	var count := Zombie.SPAWN_PER_TURN
 	if not _was_night:
 		_was_night = true
-		_spawn_progress = 0.0
 		count = Zombie.INITIAL_SPAWN
-	else:
-		_spawn_progress += Zombie.SPAWN_RATE * delta
-		count = int(_spawn_progress)
-		_spawn_progress -= count
-	if count == 0:
-		return
 	# Shuffled, so no settlement is always first in line when near MAX_ALIVE.
 	var targets := settlements.values()
 	targets.shuffle()
@@ -1046,7 +1666,8 @@ func _spawn_zombies_near(middle: Vector2i, count: int) -> void:
 		# Skip hexes cut off by water, such as small islands.
 		if map.find_path(cell, middle).is_empty():
 			continue
-		zombies[_take_id()] = {"pos": Hex.center(cell), "hp": Zombie.HP, "path": [], "target": -1}
+		zombies[_take_id()] = {"pos": Hex.center(cell), "hp": Zombie.HP, "path": [], "target": -1,
+				"atk": null, "chase": -1, "chase_cell": Vector2i(-1, -1)}
 		count -= 1
 		if count == 0:
 			return
@@ -1078,6 +1699,9 @@ func _choose_target(zombie: Dictionary) -> void:
 
 func _run_zombies(delta: float) -> void:
 	for zombie in zombies.values():
+		zombie.atk = null
+		if zombie.chase >= 0 and _chase(zombie, delta):
+			continue
 		if zombie.target == -1:
 			_choose_target(zombie)
 		if not settlements.has(zombie.target):
@@ -1087,19 +1711,62 @@ func _run_zombies(delta: float) -> void:
 		if zombie.pos.distance_to(Hex.center(settlement.cell)) <= Zombie.ATTACK_RANGE \
 				and _wall_blocking(here, settlement.cell, ZOMBIES) < 0:
 			settlement.hp -= Zombie.DAMAGE * delta
+			zombie.atk = Hex.center(settlement.cell)
 			if settlement.hp <= 0.0:
 				_destroy_settlement(zombie.target)
-		elif not zombie.path.is_empty():
-			var goal := Hex.center(zombie.path[0])
-			var next: Vector2 = zombie.pos.move_toward(goal, Zombie.SPEED * delta)
-			var wall_id := _wall_blocking(here, Hex.cell_at(next), ZOMBIES)
-			if wall_id >= 0:
-				if not _step_back_to_middle(zombie, here, ZOMBIES):
-					_damage_wall(wall_id, Zombie.DAMAGE * delta)
-				continue
-			zombie.pos = next
-			if zombie.pos == goal:
-				zombie.path.remove_at(0)
+		else:
+			_zombie_step(zombie, delta)
+
+
+## Walks along the zombie's path, hitting any wall that is in the way.
+func _zombie_step(zombie: Dictionary, delta: float) -> void:
+	if zombie.path.is_empty():
+		return
+	var here := Hex.cell_at(zombie.pos)
+	var goal := Hex.center(zombie.path[0])
+	var next: Vector2 = zombie.pos.move_toward(goal, Zombie.SPEED * delta)
+	var wall_id := _wall_blocking(here, Hex.cell_at(next), ZOMBIES)
+	if wall_id >= 0:
+		if not _step_back_to_middle(zombie, here, ZOMBIES):
+			zombie.atk = (Hex.center(walls[wall_id].a) + Hex.center(walls[wall_id].b)) / 2.0
+			_damage_wall(wall_id, Zombie.DAMAGE * delta)
+		return
+	zombie.pos = next
+	if zombie.pos == goal:
+		zombie.path.remove_at(0)
+
+
+## A zombie that was hit goes after the unit that hit it, and hits back. It gives
+## up if the unit gets too far away or can't be reached. Returns false then, so it
+## carries on to its settlement.
+func _chase(zombie: Dictionary, delta: float) -> bool:
+	var unit = units.get(zombie.chase)
+	if unit == null or zombie.pos.distance_to(unit.pos) > Zombie.CHASE_RANGE:
+		_stop_chase(zombie)
+		return false
+	var here := Hex.cell_at(zombie.pos)
+	var there := Hex.cell_at(unit.pos)
+	if zombie.pos.distance_to(unit.pos) <= Zombie.ATTACK_RANGE and _wall_blocking(here, there, ZOMBIES) < 0:
+		unit.hp -= Zombie.DAMAGE * delta
+		zombie.atk = unit.pos
+		return true
+	if here == there:
+		zombie.pos = zombie.pos.move_toward(unit.pos, Zombie.SPEED * delta)
+		return true
+	if zombie.chase_cell != there or zombie.path.is_empty():
+		zombie.chase_cell = there
+		zombie.path = map.find_path(_walking_from(zombie.pos), there, _edges_blocked_for(ZOMBIES))
+	if zombie.path.is_empty():
+		_stop_chase(zombie)
+		return false
+	_zombie_step(zombie, delta)
+	return true
+
+
+func _stop_chase(zombie: Dictionary) -> void:
+	zombie.chase = -1
+	zombie.chase_cell = Vector2i(-1, -1)
+	zombie.target = -1  # choose a settlement again
 
 
 func _damage_wall(id: int, damage: float) -> void:
@@ -1133,6 +1800,7 @@ func _run_settlements(delta: float) -> void:
 		settlement.time_left -= delta
 		if settlement.time_left <= 0.0:
 			_spawn_unit(settlement.owner, settlement.training, settlement.cell)
+			_notify(settlement.owner, "A %s is ready" % settlement.training, settlement.cell)
 			settlement.training = ""
 
 
@@ -1141,6 +1809,8 @@ func _run_turrets(delta: float) -> void:
 	for turret in turrets.values():
 		if turret.time_left > 0.0:
 			turret.time_left = maxf(turret.time_left - delta, 0.0)
+			if turret.time_left <= 0.0:
+				_notify(turret.owner, "A turret is finished", turret.cell)
 			continue
 		turret.reload = maxf(turret.reload - delta, 0.0)
 		if turret.reload > 0.0:
@@ -1181,12 +1851,8 @@ func _run_bullets(delta: float) -> void:
 			bullet.pos = bullet.pos.move_toward(zombie.pos, step)
 
 
-## Every COLLECT_INTERVAL seconds: prices move, then everyone trades at them.
-func _collect(delta: float) -> void:
-	time_to_collect -= delta
-	if time_to_collect > 0.0:
-		return
-	time_to_collect += ResourceTypes.COLLECT_INTERVAL
+## When a turn ends: prices move, then everyone trades at them.
+func _pay_out() -> void:
 	_update_prices()
 	var accounts := run_market()
 	last_trades = _flows.duplicate()
@@ -1205,6 +1871,7 @@ func _spawn_unit(player: int, type: String, cell: Vector2i) -> void:
 		"pos": Hex.center(cell),
 		"hp": Units.TYPES[type].HP,
 		"path": [],
+		"atk": null,  # where it is hitting right now, or null; the picture uses it
 	}
 
 
@@ -1219,15 +1886,16 @@ func _take_id() -> int:
 func _pack_state() -> PackedByteArray:
 	var accounts := players.map(func(player):
 		return [player.gold, player.tax, player.needs_met, player.happiness, player.reserves, player.tariffs,
-				player.income, player.sales, player.spending])
+				player.income, player.sales, player.spending, player.shipping])
 	var owners := PackedByteArray()  # 0 = no owner, 1 = player 0, and so on
 	for tile in map.tiles:
 		owners.append(tile.owner + 1)
-	# Zombies go as a flat list (id, x, y, hp, id, x, y, hp...) to keep this small.
+	# Zombies go as a flat list (id, x, y, hp, hit x, hit y, id, ...) to keep this small.
 	var packed_zombies := PackedFloat32Array()
 	for id in zombies:
 		var zombie: Dictionary = zombies[id]
-		packed_zombies.append_array([id, zombie.pos.x, zombie.pos.y, zombie.hp])
+		var hit: Vector2 = zombie.atk if zombie.atk != null else Vector2(NAN, NAN)
+		packed_zombies.append_array([id, zombie.pos.x, zombie.pos.y, zombie.hp, hit.x, hit.y])
 	var packed_bullets := PackedFloat32Array()  # id, x, y, angle, and so on
 	for id in bullets:
 		var bullet: Dictionary = bullets[id]
@@ -1237,8 +1905,9 @@ func _pack_state() -> PackedByteArray:
 		var citizen: Dictionary = citizens[id]
 		packed_citizens.append_array([id, citizen.pos.x, citizen.pos.y,
 				citizen.settlement, citizen.job.x, citizen.job.y])
-	var state := [units, settlements, accounts, owners, time_to_collect, clock, turrets, packed_zombies, packed_bullets, packed_citizens, walls,
-			prices, buildings.keys(), winner, win_reason, held, last_trades, payouts, mine]
+	var state := [units, settlements, accounts, owners, clock, turrets, packed_zombies, packed_bullets, packed_citizens, walls,
+			prices, buildings, winner, win_reason, held, last_trades, payouts, mine,
+			[resolving, turn, plan_time_left, action_time, done], markets]
 	return var_to_bytes(state).compress(FileAccess.COMPRESSION_GZIP)
 
 
@@ -1258,29 +1927,34 @@ func receive_state(packed: PackedByteArray) -> void:
 		players[i].income = state[2][i][6]
 		players[i].sales = state[2][i][7]
 		players[i].spending = state[2][i][8]
-	prices = state[11]
-	winner = state[13]
-	win_reason = state[14]
-	held = state[15]
-	last_trades = state[16]
-	payouts = state[17]
-	mine = state[18]
-	buildings = {}
-	for cell in state[12]:
-		buildings[cell] = true
+		players[i].shipping = state[2][i][9]
+	prices = state[10]
+	winner = state[12]
+	win_reason = state[13]
+	held = state[14]
+	last_trades = state[15]
+	payouts = state[16]
+	mine = state[17]
+	resolving = state[18][0]
+	turn = state[18][1]
+	plan_time_left = state[18][2]
+	action_time = state[18][3]
+	done = state[18][4]
+	markets = state[19]
+	buildings = state[11]
 	for i in map.tiles.size():
 		map.tiles[i].owner = state[3][i] - 1
-	time_to_collect = state[4]
-	clock = state[5]
-	turrets = state[6]
-	walls = state[10]
+	clock = state[4]
+	turrets = state[5]
+	walls = state[9]
 	zombies = {}
-	for i in range(0, state[7].size(), 4):
-		zombies[int(state[7][i])] = {"pos": Vector2(state[7][i + 1], state[7][i + 2]), "hp": state[7][i + 3]}
+	for i in range(0, state[6].size(), 6):
+		zombies[int(state[6][i])] = {"pos": Vector2(state[6][i + 1], state[6][i + 2]), "hp": state[6][i + 3],
+				"atk": null if is_nan(state[6][i + 4]) else Vector2(state[6][i + 4], state[6][i + 5])}
 	bullets = {}
-	for i in range(0, state[8].size(), 4):
-		bullets[int(state[8][i])] = {"pos": Vector2(state[8][i + 1], state[8][i + 2]), "angle": state[8][i + 3]}
+	for i in range(0, state[7].size(), 4):
+		bullets[int(state[7][i])] = {"pos": Vector2(state[7][i + 1], state[7][i + 2]), "angle": state[7][i + 3]}
 	citizens = {}
-	for i in range(0, state[9].size(), 6):
-		citizens[int(state[9][i])] = {"pos": Vector2(state[9][i + 1], state[9][i + 2]),
-				"settlement": int(state[9][i + 3]), "job": Vector2i(int(state[9][i + 4]), int(state[9][i + 5]))}
+	for i in range(0, state[8].size(), 6):
+		citizens[int(state[8][i])] = {"pos": Vector2(state[8][i + 1], state[8][i + 2]),
+				"settlement": int(state[8][i + 3]), "job": Vector2i(int(state[8][i + 4]), int(state[8][i + 5]))}

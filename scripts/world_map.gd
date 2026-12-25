@@ -45,7 +45,46 @@ static func generate(map_seed: int, biome_size := WorldMapSettings.BIOME_SIZE) -
 					# used as a resource amount.
 					entry.append((noise.get_noise_2d(x, y) + 1.0) / 2.0)
 			data.append(entry)
+	_balance(data)
 	return data
+
+
+## Nudges each terrain's values up or down until every terrain wins about the
+## same number of land hexes, so no map is mostly one terrain.
+static func _balance(data: Array) -> void:
+	var land := 0
+	for entry in data:
+		if not entry.is_empty():
+			land += 1
+	if land == 0:
+		return
+	var kinds := 4
+	var bias := PackedFloat32Array()
+	bias.resize(kinds)
+	for attempt in 300:
+		var counts := PackedInt32Array()
+		counts.resize(kinds)
+		for entry in data:
+			if entry.is_empty():
+				continue
+			var best := 0
+			for i in range(1, kinds):
+				if entry[i] + bias[i] > entry[best] + bias[best]:
+					best = i
+			counts[best] += 1
+		var worst := 0.0
+		for i in kinds:
+			var share := float(counts[i]) / land
+			worst = maxf(worst, absf(share - 1.0 / kinds))
+			bias[i] += (1.0 / kinds - share) * 0.15
+		if worst < 0.01:
+			break
+	# Shifted values may leave 0..1; only their order and size matter downstream.
+	for entry in data:
+		if entry.is_empty():
+			continue
+		for i in kinds:
+			entry[i] += bias[i]
 
 
 static func _make_noise(noise_seed: int, frequency: float) -> FastNoiseLite:

@@ -13,7 +13,6 @@ const PER_HEX := 2  # the most that can work one hex
 # Each terrain makes only its own resource. A work building multiplies it.
 const RICHNESS_MIN := 1
 const RICHNESS_MAX := 12
-const BUILT_MULTIPLIER := 2.0
 const JOB_REVIEW_CHANCE := 0.5  # each payout, the chance a citizen rethinks its job
 
 # Needs

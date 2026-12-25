@@ -25,12 +25,12 @@ func is_land() -> bool:
 
 ## What one untaxed worker on this hex makes each payout: only its terrain's
 ## resource, and more of it with a work building. Water can't be worked.
-func yields(built := false) -> PackedFloat32Array:
+func yields(level := 0) -> PackedFloat32Array:
 	var result := PackedFloat32Array()
 	if not is_land():
 		return result
 	result.resize(ResourceTypes.NAMES.size())  # all zeros
-	result[terrain] = richness * (Citizen.BUILT_MULTIPLIER if built else 1.0)
+	result[terrain] = richness * WorkBuildings.OUTPUT[level]
 	return result
 
 

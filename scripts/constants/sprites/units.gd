@@ -5,4 +5,5 @@ class_name Units
 const TYPES := {
 	"settler": preload("res://scripts/constants/sprites/settler.gd"),
 	"warrior": preload("res://scripts/constants/sprites/warrior.gd"),
+	"archer": preload("res://scripts/constants/sprites/archer.gd"),
 }
